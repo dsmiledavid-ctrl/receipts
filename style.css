@@ -188,3 +188,23 @@ article .pending ~ button { background: var(--amber); border-color: transparent;
   article { gap: 8px; grid-template-columns: 42px minmax(0, 1fr) 44px; }
   .review header button { font-size: .9rem; }
 }
+#code { width: 100%; padding: 14px; background: white; border: 1px solid #babbb5; }
+.toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 24px 0; }
+.toggle input { appearance: auto; -webkit-appearance: checkbox; width: 26px; height: 26px; accent-color: var(--ink); }
+#pairWarning:not(:empty) { padding: 14px; background: var(--danger); color: white; text-align: center; }
+#delivery:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  color: var(--danger);
+  background: #ffebe6;
+  border: 2px solid currentColor;
+  border-radius: 16px;
+  font-size: 1.15rem;
+}
+#delivery button { background: var(--danger); color: white; min-width: 88px; }
+#delivery small { width: 100%; color: inherit; }
+[hidden] { display: none !important; }
+.delivery-state { display: block; }

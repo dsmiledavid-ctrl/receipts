@@ -2,11 +2,37 @@
 
 const LONG_EDGE = 2000;
 const JPEG_QUALITY = 0.8;
-const BUILD = 1;
+const BUILD = 2;
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 
 // All interface copy, including the installed name in manifest.json.
 const copy = {
+  paste: ['連携コードを貼り付け', 'Paste pairing code'],
+  pair: ['連携する', 'Pair'],
+  pairing: ['連携中…', 'Connecting…'],
+  paired: ['連携しました', 'Paired'],
+  copyLink: ['このコードをコピーして、ホーム画面のアプリの『設定 → 連携コードを貼り付け』に貼ってください', 'Copy this link, open the app on your Home Screen and choose Settings → Paste pairing code.'],
+  copy: ['コピー', 'Copy'],
+  copied: ['コピーしました', 'Copied'],
+  copyError: ['コピーできませんでした。元のリンクをコピーしてください。', 'Could not copy. Copy the original link instead.'],
+  invalidPair: ['連携コードを確認してください', 'Check the pairing code.'],
+  finishFirst: ['この領収書を処理してから、連携リンクを開き直してください', 'Finish this receipt, then open the pairing link again.'],
+  pairError: ['連携できません。通信とコードを確認してください。', 'Could not pair. Check your connection and code.'],
+  revoked: ['連携が無効です。事務所に連絡してください', 'Pairing is invalid. Contact the agency.'],
+  unpair: ['連携を解除', 'Unpair'],
+  unpairConfirm: ['連携を解除しますか？ 未送信の写真は残ります。同じコードで再連携すると送信できます。', 'Unpair? Unsent photos stay here. Pair with the same code to resume sending.'],
+  replacePair: ['連携先を変更しますか？ これまでの未送信の写真は元の連携先にのみ送れます。', 'Change pairing? Earlier unsent photos can only go to the original pairing.'],
+  files: ['ファイルにも保存する', 'Also save to Files'],
+  skipped: ['共有なし', 'Sharing off'],
+  unsent: ['未送信', 'Unsent'],
+  unsentCount: ['未送信 {n}件', 'Unsent · {n}'],
+  sent: ['送信済み', 'Sent'],
+  send: ['送信', 'Send'],
+  sending: ['送信します', 'Sending'],
+  reconnect: ['元のコードで再連携してください', 'Pair again with the original code.'],
+  noJobs: ['仕事名がありません。事務所に連絡してください。', 'No jobs available. Contact the agency.'],
+  limit: ['1件につき20枚までです', 'Up to 20 pages per receipt'],
+  keep: ['未送信・未保存の写真は自動で削除されません。送信と共有が完了すると、写真は30日間残ります。共有しない場合は送信から30日間です。', 'Unsent or unshared photos never expire automatically. Photos stay for 30 days after sending and sharing, or after sending if sharing is off.'],
   title: ['領収書', 'Receipts'],
   setup: ['はじめの設定', 'Get started'],
   name: ['名前', 'Short name'],
@@ -77,11 +103,17 @@ let db;
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(scope, 1);
+    const request = indexedDB.open(scope, 2);
     request.onupgradeneeded = () => {
-      for (const name of ['settings', 'receipts', 'pages']) request.result.createObjectStore(name);
+      const database = request.result;
+      for (const name of ['settings', 'receipts', 'pages', 'outbox']) {
+        if (!database.objectStoreNames.contains(name)) database.createObjectStore(name);
+      }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      request.result.onversionchange = () => request.result.close();
+      resolve(request.result);
+    };
     request.onerror = () => reject(request.error);
   });
 }
@@ -108,7 +140,111 @@ function read(store, key) {
   });
 }
 
+// Strip incoming credentials before opening storage or making requests.
+function takeLink() {
+  if (!location.hash.startsWith('#pair=')) return null;
+  const link = location.href;
+  history.replaceState(history.state, '', location.pathname + location.search);
+  return link;
+}
+
+let incoming = takeLink();
+let agency;
+let jobsRequest;
+
+function decodePair(input) {
+  try {
+    const value = input.trim();
+    const hash = value.includes('#pair=') ? new URL(value).hash : '';
+    if (hash && !hash.startsWith('#pair=')) return null;
+    const code = hash ? hash.slice(6) : value;
+    if (!/^[\w-]+$/.test(code)) return null;
+    const bytes = Uint8Array.from(atob(code.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+    const { v, url, token, name } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (v !== 1 || typeof url !== 'string' ||
+        !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url) ||
+        typeof name !== 'string' || !name.trim() || typeof token !== 'string' || !token.trim()) return null;
+    return { url, token, name };
+  } catch {
+    return null;
+  }
+}
+
+// No request URLs or response bodies go to the console, history or app cache.
+async function requestJSON(url, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const response = await fetch(url, {
+      ...options, signal: controller.signal, redirect: 'follow',
+      cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer'
+    });
+    if (!response.ok) return null;
+    return await response.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function saveAgency(next) {
+  return transaction(['settings'], 'readwrite', store => {
+    if (next) store.put(next, 'agency');
+    else store.delete('agency');
+  });
+}
+
+// A late job refresh must never restore a credential removed by another tab.
+function patchAgency(pair, fields) {
+  return transaction(['settings'], 'readwrite', store => {
+    const current = store.get('agency');
+    current.onsuccess = () => {
+      if (current.result?.owner === pair.owner) store.put({ ...current.result, ...fields }, 'agency');
+    };
+  });
+}
+
+function updateWarning() {
+  document.querySelector('#pairWarning').textContent = agency?.invalid ? t('revoked') : '';
+}
+
+async function invalidate(pair) {
+  if (pair !== agency || pair.invalid) return;
+  pair.invalid = true;
+  updateWarning();
+  await patchAgency(pair, { invalid: true });
+}
+
 const JobSource = {
+  async fetch(pair) {
+    const result = await requestJSON(pair.url + '?action=jobs&token=' + encodeURIComponent(pair.token));
+    if (result?.error === 'bad_token') return 'revoked';
+    if (result?.ok !== true || result.v !== 1 || !Array.isArray(result.jobs) ||
+        !result.jobs.every(job => typeof job === 'string' && job.trim())) return null;
+    return result.jobs;
+  },
+
+  async refresh() {
+    const pair = agency;
+    if (!pair || !navigator.onLine || jobsRequest === pair) return;
+    jobsRequest = pair;
+    try {
+      const jobs = await this.fetch(pair);
+      if (pair !== agency || !jobs) return;
+      if (jobs === 'revoked') return await invalidate(pair);
+      const changed = JSON.stringify(pair.jobs) !== JSON.stringify(jobs);
+      if (!changed && !pair.invalid) return;
+      pair.jobs = jobs;
+      pair.invalid = false;
+      updateWarning();
+      if (changed && root.classList.contains('review')) showJobs();
+      await patchAgency(pair, { jobs, invalid: false });
+    } finally {
+      if (jobsRequest === pair) jobsRequest = null;
+    }
+  },
+
   async load() {
     const settings = await read('settings', 'profile');
     if (settings) return settings;
@@ -139,19 +275,43 @@ function loadPages(record) {
   });
 }
 
-function clearPages(record, removeRecord) {
-  return transaction(['receipts', 'pages'], 'readwrite', (receipts, pages) => {
-    pages.delete(IDBKeyRange.bound([record.id, 0], [record.id, record.count - 1]));
-    if (removeRecord) receipts.delete(record.id);
-    else receipts.put({ ...record, expired: true }, record.id);
+// Separate outbox rows keep the native share callback from overwriting an
+// acknowledgement. JPEGs are already durable, so queue only references to them.
+const deliveries = new Map();
+const keyOf = page => page.id + ':' + page.index;
+function uploadState(record) {
+  if (!record.paired) return null;
+  let sentAt = 0;
+  for (let index = 0; index < record.count; index++) {
+    const page = deliveries.get(keyOf({ id: record.id, index }));
+    if (!page?.sentAt) return 'unsent';
+    sentAt = Math.max(sentAt, page.sentAt);
+  }
+  return sentAt;
+}
+
+async function clearPages(record, removeRecord) {
+  if (uploadState(record) === 'unsent') return;
+  const range = IDBKeyRange.bound([record.id, 0], [record.id, record.count - 1]);
+  await transaction(['receipts', 'pages', 'outbox'], 'readwrite', (receipts, pages, outbox) => {
+    pages.delete(range);
+    if (removeRecord) {
+      receipts.delete(record.id);
+      outbox.delete(range);
+    } else receipts.put({ ...record, expired: true }, record.id);
   });
+  if (removeRecord) {
+    for (let index = 0; index < record.count; index++) deliveries.delete(keyOf({ id: record.id, index }));
+  }
 }
 
 async function expireShared() {
   for (const item of await read('receipts')) {
-    if (item.status === 'shared' && !item.expired && Date.now() - item.sharedAt >= KEEP_MS) {
-      await clearPages(item, false);
-    }
+    if (item.expired || !['shared', 'skipped'].includes(item.status)) continue;
+    const sentAt = uploadState(item);
+    if (sentAt === 'unsent') continue;
+    const completed = Math.max(item.sharedAt || 0, sentAt || 0);
+    if (completed && Date.now() - completed >= KEEP_MS) await clearPages(item, false);
   }
 }
 
@@ -258,6 +418,123 @@ async function processPhoto(file, gallery, first) {
   }
 }
 
+function localISO(time) {
+  const offset = -new Date(time).getTimezoneOffset();
+  const wall = new Date(time + offset * 60000).toISOString().slice(0, 19);
+  return wall + (offset < 0 ? '-' : '+') + pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
+}
+
+function base64JPEG(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function enqueue(record, owner) {
+  const entries = Array.from({ length: record.count }, (_, index) => ({ id: record.id, index, owner }));
+  await transaction(['outbox', 'receipts'], 'readwrite', (outbox, receipts) => {
+    for (const entry of entries) outbox.add(entry, [entry.id, entry.index]);
+    receipts.put(record, record.id);
+  });
+  for (const entry of entries) deliveries.set(keyOf(entry), entry);
+  updateDelivery();
+  sendQueued();
+}
+
+async function upload(page, pair) {
+  const key = [page.id, page.index];
+  const receipt = await read('receipts', page.id);
+  if (!receipt) {
+    deliveries.delete(keyOf(page));
+    updateDelivery();
+    return;
+  }
+  const data = await base64JPEG(await read('pages', key));
+  if (pair !== agency || pair.invalid) return;
+  const active = await read('settings', 'agency');
+  if (pair !== agency || pair.invalid) return;
+  if (active?.owner !== pair.owner) {
+    // Another window changed the pairing. Do not send with stale credentials.
+    pair.invalid = true;
+    updateWarning();
+    updateDelivery();
+    return;
+  }
+  const response = await requestJSON(pair.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({
+      v: 1, action: 'upload', token: pair.token, receiptId: page.id,
+      page: page.index + 1, pages: receipt.count, job: receipt.job,
+      takenAt: receipt.takenAt, fileName: filename(receipt, page.index), data
+    })
+  });
+  if (response?.error === 'bad_token') return invalidate(pair);
+  const update = { ...page };
+  if (response?.ok === true) {
+    update.sentAt = Date.now();
+  } else {
+    update.failures = (page.failures || 0) + 1;
+    update.retryAt = Date.now() + Math.min(300000, 2000 * 2 ** (update.failures - 1));
+  }
+  // Another tab may already have confirmed or removed this page.
+  await transaction(['outbox'], 'readwrite', store => {
+    const check = store.get(key);
+    check.onsuccess = () => {
+      if (check.result && !check.result.sentAt) store.put(update, key);
+    };
+  });
+  const persisted = await read('outbox', key);
+  if (persisted) deliveries.set(keyOf(page), persisted);
+  else deliveries.delete(keyOf(page));
+  updateDelivery();
+}
+
+let sending = false, retryTimer;
+function sendQueued(manual = false) {
+  if (sending || !agency || agency.invalid || !navigator.onLine) return;
+  clearTimeout(retryTimer);
+  sending = true;
+  drain(manual).catch(() => {
+    sending = false;
+    warn('storage');
+    retryTimer = setTimeout(sendQueued, 30000);
+  });
+}
+
+async function drain(manual) {
+  // Process one JPEG at a time. A failed page waits its turn without blocking
+  // later pages. The deadlines survive a restart and manual Send can retry now.
+  const forced = new Set(manual ? deliveries.keys() : []);
+  while (agency && !agency.invalid && navigator.onLine) {
+    const waiting = [...deliveries.values()].filter(p => !p.sentAt && p.owner === agency.owner);
+    if (!waiting.length) break;
+    const ready = waiting.find(p => forced.has(keyOf(p)) || !p.retryAt || p.retryAt <= Date.now());
+    if (!ready) {
+      const next = Math.min(...waiting.map(p => p.retryAt));
+      retryTimer = setTimeout(sendQueued, Math.max(0, next - Date.now()));
+      break;
+    }
+    forced.delete(keyOf(ready));
+    await upload(ready, agency);
+  }
+  sending = false;
+}
+
+async function reconnect() {
+  if (!agency) return;
+  sendQueued();
+  try {
+    await JobSource.refresh();
+    sendQueued();
+  } catch {
+    warn('storage');
+  }
+}
+
 // Start the pending write and invoke Web Share in the same tap. A reload before
 // commit leaves the original draft intact. No handoff can prove a Files save.
 const ReceiptSink = {
@@ -267,11 +544,23 @@ const ReceiptSink = {
     }));
   },
 
-  async share(record, blobs) {
+  save(record, blobs) {
+    if (!agency) return this.share(record, blobs);
+    record.paired = true;
+    record.status = agency.files ? 'pending' : 'skipped';
+    record.takenAt = record.takenAt || localISO(record.time);
+    // Issue every IDB write before sharing. Awaiting the transaction here
+    // would risk losing activation. Uploads start only after commit.
+    const committed = enqueue(record, agency.owner);
+    if (agency.files) return this.share(record, blobs, committed);
+    return committed.then(() => record);
+  },
+
+  async share(record, blobs, queued) {
     const pending = { ...record, status: 'pending', sharedAt: null };
     const files = this.files(pending, blobs);
     const selected = pending.single ? [files[pending.next]] : files;
-    const committed = writeReceipt(pending);
+    const committed = queued || writeReceipt(pending);
     let handoff;
     try {
       if (!navigator.share || (navigator.canShare && !navigator.canShare({ files: selected }))) {
@@ -378,6 +667,7 @@ function setLanguage(lang) {
   document.documentElement.lang = lang;
   document.title = t('title');
   offline.textContent = offlineMessage ? t(offlineMessage) : '';
+  updateWarning();
 }
 
 function install() {
@@ -386,20 +676,84 @@ function install() {
     <p>${t('installStep')}</p><p>${t('iconStep')}</p>`);
 }
 
+function pairScreen(link = null) {
+  incoming = link;
+  if (link && !decodePair(link)) {
+    incoming = null;
+    view('intro', `${header('settings', 'resume')}<p>${t('invalidPair')}</p>`);
+    return;
+  }
+  if (link && isIOS && !standalone) {
+    view('intro', `${logo}<p>${t('copyLink')}</p>
+      <button class="primary" data-act="copy">${t('copy')}</button>`);
+    return;
+  }
+  view('intro', `${header('paste', link ? 'resume' : 'settings')}
+    ${link ? `<p>${escapeText(decodePair(link).name)}</p>` :
+      `<input id="code" type="password" aria-label="${t('paste')}" autocomplete="off" spellcheck="false">`}
+    <button class="primary" data-act="pair">${t('pair')}</button>`);
+}
+
+async function pairDevice() {
+  const field = root.querySelector('#code');
+  const pair = decodePair(incoming || field.value);
+  if (field) field.value = '';
+  if (!pair) return warn('invalidPair');
+  if (agency && !confirm(t('replacePair'))) return;
+  warn('pairing');
+  const ping = await requestJSON(pair.url + '?action=ping');
+  if (ping?.ok !== true || ping.v !== 1) return warn('pairError');
+  const jobs = await JobSource.fetch(pair);
+  if (!jobs || jobs === 'revoked') return warn(jobs || 'pairError');
+
+  // Outbox records carry a one-way pairing identity, never credentials.
+  const key = new TextEncoder().encode(JSON.stringify([pair.url, pair.token]));
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', key));
+  pair.owner = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
+  pair.jobs = jobs;
+  pair.files = agency?.owner === pair.owner ? agency.files : true;
+  if (!profile) {
+    profile = { language, helpSeen: false };
+    await JobSource.save(profile);
+  }
+  await changeAgency(pair);
+  incoming = null;
+  await resume();
+  sendQueued();
+  warn('paired');
+}
+
+async function changeAgency(next) {
+  const previous = agency;
+  agency = next;
+  try {
+    await saveAgency(next);
+  } catch (error) {
+    agency = previous;
+    throw error;
+  }
+  updateWarning();
+}
+
 function settings(values = profile) {
-  const heading = profile ? header('settings') : `${logo}<h1>${t('setup')}</h1>`;
+  const configured = agency || profile?.jobs;
+  const heading = configured ? header('settings') : `${logo}<h1>${t('setup')}</h1>`;
   view('settings', `${heading}
-    <form>
+    ${agency ? `<p>${escapeText(agency.name)}</p>
+      <label class="toggle">${t('files')}<input id="files" type="checkbox" ${agency.files ? 'checked' : ''}></label>
+      <button class="link danger" data-act="unpair">${t('unpair')}</button>` : `<form>
       <label>${t('name')}<input name="name" required maxlength="36" placeholder="PerformerA" autocomplete="off"></label>
       <label>${t('jobs')}<small>${t('lines')}</small>
         <textarea name="jobs" required rows="5" placeholder="WinterGala&#10;HotelShow&#10;KidsFestival"></textarea>
       </label>
-      <button class="primary" type="submit">${t(profile ? 'done' : 'next')}${icon('right')}</button>
-    </form>
-    ${profile ? `<button data-act="help" class="link">${icon('folder')}${t('help')}</button>` : ''}
+      <button class="primary" type="submit">${t(configured ? 'done' : 'next')}${icon('right')}</button>
+    </form>`}
+    <button data-act="paste" class="link">${t('paste')}</button>
+    ${configured ? `<button data-act="help" class="link">${icon('folder')}${t('help')}</button>` : ''}
     <footer><small>v${BUILD}</small><button data-act="language">${t('language')}</button></footer>`);
+  if (agency) return;
   root.querySelector('input').value = values?.name ?? '';
-  root.querySelector('textarea').value = values?.jobs.join('\n') ?? '';
+  root.querySelector('textarea').value = values?.jobs?.join('\n') ?? '';
 }
 
 function formValues() {
@@ -430,12 +784,35 @@ function help(first = false) {
     <button class="primary" data-act="helpDone">${t('done')}</button>`);
 }
 
+function updateDelivery() {
+  const panel = root.querySelector('#delivery');
+  if (panel) {
+    const waiting = [...deliveries.values()].filter(page => !page.sentAt);
+    panel.hidden = !waiting.length;
+    panel.querySelector('strong').textContent = t('unsentCount', { n: waiting.length });
+    const mine = waiting.some(page => page.owner === agency?.owner);
+    panel.querySelector('button').hidden = !mine;
+    panel.querySelector('small').hidden = !waiting.some(page => page.owner !== agency?.owner);
+  }
+  for (const row of root.querySelectorAll('article[data-id]')) {
+    const status = row.querySelector('.delivery-state');
+    if (!status) continue;
+    const pending = uploadState(records.find(record => record.id === row.dataset.id)) === 'unsent';
+    status.textContent = t(pending ? 'unsent' : 'sent');
+    status.classList.toggle('danger', pending);
+    row.querySelector('[data-act=remove]').disabled = pending;
+  }
+}
+
 function home() {
   const pending = records.filter(r => r.status === 'pending').length;
   current = null;
   photos = [];
   view('home', `<header>${logo}<h1>${t('title')}</h1>
     <button class="square" data-act="settings" aria-label="${t('settings')}">${icon('settings')}</button></header>
+    <section id="delivery" aria-live="polite" hidden>
+      <strong></strong><button data-act="send">${t('send')}</button><small>${t('reconnect')}</small>
+    </section>
     <section class="actions">
       <button class="primary take" data-act="camera">${icon('camera')}${t('camera')}</button>
       <button class="link" data-act="gallery">${icon('gallery')}${t('gallery')}</button>
@@ -443,6 +820,7 @@ function home() {
     <button class="row" data-act="history">${icon('history')}${t('history')}
       ${pending ? `<strong class="pending">${t('count', {n: pending})}</strong>` : ''}
       ${icon('right')}</button>`);
+  updateDelivery();
 }
 
 function preview(index) {
@@ -459,15 +837,23 @@ function preview(index) {
 function review() {
   view('review', `<header>
       <button data-act="retake">${icon('retake')}${t('retake')}</button>
-      <button data-act="more">${icon('add')}${t('more')}</button>
+      <button data-act="more" ${agency && current.count >= 20 ? 'disabled' : ''}>${icon('add')}${t('more')}</button>
     </header>
     <div class="crop"><img alt="${t('check')}"></div>
     <div class="caption"><span>${t('check')}</span><strong>${t('page', {n: current.count})}</strong></div>
+    ${agency && current.count >= 20 ? `<p>${t('limit')}</p>` : ''}
     <h1>${t('job')}</h1>
-    <div class="jobs">${profile.jobs.map((job, i) =>
-      `<button data-act="job" data-index="${i}" class="${job === profile.last ? 'last' : ''}">${escapeText(job)}${icon('right')}</button>`).join('')}</div>
+    <div class="jobs"></div>
     <button class="link danger" data-act="discard">${icon('remove')}${t('remove')}</button>`);
+  showJobs();
   preview(current.count - 1);
+}
+
+function showJobs() {
+  const jobs = agency?.jobs ?? profile.jobs;
+  root.querySelector('.jobs').innerHTML = jobs.map(job =>
+    `<button data-act="job" class="${job === profile.last ? 'last' : ''}">${escapeText(job)}${icon('right')}</button>`
+  ).join('') || `<p>${t('noJobs')}</p>`;
 }
 
 function single(downloaded = false) {
@@ -487,19 +873,20 @@ function single(downloaded = false) {
 function historyList() {
   const entries = records.filter(r => r.status !== 'draft').sort((a, b) => b.created - a.created);
   view('history', `${header('history')}
-    <p>${t('reminder')}</p>
+    ${entries.some(item => item.status !== 'skipped') || !agency ? `<p>${t('reminder')}</p>` : ''}
     ${entries.length ? '' : `<p class="muted">${t('empty')}</p>`}
     ${entries.map(item => `<article data-id="${item.id}">
       <img alt="">
-      <div><strong class="${item.status}">${t(item.status)}</strong>
+      <div>${item.paired ? '<strong class="delivery-state"></strong> ' : ''}<strong class="${item.status}">${t(item.status)}</strong>
         <small>${new Date(item.time).toLocaleString(language, {dateStyle:'short', timeStyle:'short'})}</small>
         <p class="filename">${escapeText(filename(item, 0))}</p>
-        ${item.expired ? '' : `<button disabled data-act="retry">${t(item.status === 'pending' ? 'save' : 'again')}</button>`}
+        ${item.expired ? '' : `<button disabled data-act="retry">${t(item.status === 'shared' ? 'again' : 'save')}</button>`}
         ${isAndroid && item.status === 'pending' ? `<button disabled data-act="localCopy">${t('download')}</button>` : ''}
       </div>
       <button class="square danger" data-act="remove" aria-label="${t('remove')}">${icon('remove')}</button>
     </article>`).join('')}
-    <p class="muted">${t('retention')}</p>`);
+    <p class="muted">${t(entries.some(item => item.paired) ? 'keep' : 'retention')}</p>`);
+  updateDelivery();
 
   // Load blobs before the tap to preserve user activation, only for visible rows.
   observer = new IntersectionObserver(entries => {
@@ -526,8 +913,13 @@ function historyList() {
   });
 }
 
+let messageTimer;
 function warn(key) {
+  clearTimeout(messageTimer);
   notice.textContent = t(key);
+  if (['paired', 'copied', 'sending'].includes(key)) {
+    messageTimer = setTimeout(() => { notice.textContent = ''; }, 3000);
+  }
 }
 
 async function run(action) {
@@ -538,7 +930,6 @@ async function run(action) {
   try {
     await action();
   } catch (error) {
-    console.error(error);
     warn('storage');
   } finally {
     busy = false;
@@ -568,6 +959,7 @@ async function capture(file, gallery) {
   if (first) {
     draft.thumb = page.thumb;
     draft.time = page.time;
+    draft.takenAt = localISO(page.time);
   }
   if (!replacing) draft.count++;
   unwrittenPage = { draft, blob: page.blob };
@@ -599,11 +991,13 @@ async function finish(record) {
 }
 
 async function tag(job) {
+  if (agency && current.count > 20) return warn('limit');
   const record = {
-    ...current, job, base: receiptName(profile, job, current.time, records), next: 0
+    ...current, job, base: receiptName(agency || profile, job, current.time, records), next: 0
   };
-  const result = await ReceiptSink.share(record, photos);
+  const result = await ReceiptSink.save(record, photos);
   await finish(result);
+  if (result.status === 'skipped') warn('sending');
   profile.last = job;
   await JobSource.save(profile);
 }
@@ -611,10 +1005,29 @@ async function tag(job) {
 async function act(button) {
   const item = records.find(r => r.id === button.closest('article')?.dataset.id);
   switch (button.dataset.act) {
+    case 'resume':
+      incoming = null;
+      return resume();
+    case 'paste': return pairScreen();
+    case 'copy':
+      try {
+        await navigator.clipboard.writeText(incoming);
+        warn('copied');
+      } catch {
+        warn('copyError');
+      }
+      break;
+    case 'pair': return pairDevice();
+    case 'unpair':
+      if (confirm(t('unpairConfirm'))) {
+        await changeAgency(null);
+        return resume();
+      }
+      break;
     case 'settings': return settings();
     case 'home': return home();
     case 'language': {
-      const values = formValues();
+      const values = agency ? profile : formValues();
       setLanguage(language === 'ja' ? 'en' : 'ja');
       settings(values);
       if (profile) {
@@ -641,13 +1054,17 @@ async function act(button) {
         else home();
       }
       break;
-    case 'job': return tag(profile.jobs[button.dataset.index]);
+    case 'job': return tag(button.textContent);
     case 'discard':
       if (confirm(t('discard'))) {
         await clearPages(current, true);
         records = records.filter(r => r.id !== current.id);
         home();
       }
+      break;
+    case 'send':
+      if (agency?.invalid) reconnect();
+      else sendQueued(true);
       break;
     case 'history': return historyList();
     case 'localCopy':
@@ -671,13 +1088,27 @@ async function act(button) {
       return finish(pending);
     }
     case 'remove':
-      if (confirm(t('confirm'))) {
+      if (uploadState(item) !== 'unsent' && confirm(t('confirm'))) {
         await clearPages(item, true);
         records = records.filter(r => r.id !== item.id);
         historyList();
       }
   }
 }
+
+root.addEventListener('change', event => {
+  if (event.target.id !== 'files') return;
+  run(async () => {
+    const previous = agency.files;
+    agency.files = event.target.checked;
+    try {
+      await patchAgency(agency, { files: agency.files });
+    } catch (error) {
+      event.target.checked = agency.files = previous;
+      throw error;
+    }
+  });
+});
 
 root.addEventListener('click', event => {
   const button = event.target.closest('button[data-act]');
@@ -720,10 +1151,18 @@ async function prepareOffline() {
 async function start() {
   db = await openDatabase();
   profile = await JobSource.load();
+  agency = await read('settings', 'agency');
   setLanguage(profile?.language ?? 'ja');
+  for (const page of await read('outbox')) deliveries.set(keyOf(page), page);
   await expireShared();
   records = await read('receipts');
-  if (!profile) {
+  await resume();
+  if (incoming) openPairLink(incoming);
+  reconnect();
+}
+
+async function resume() {
+  if (!agency && !profile?.jobs) {
     if (isIOS && !standalone) return install();
     return settings();
   }
@@ -737,5 +1176,22 @@ async function start() {
   home();
 }
 
+function openPairLink(link) {
+  if (current || unwrittenPage) {
+    incoming = null;
+    warn('finishFirst');
+    return;
+  }
+  pairScreen(link);
+}
+
+window.addEventListener('hashchange', () => {
+  const link = takeLink();
+  if (link && !busy) openPairLink(link);
+});
+window.addEventListener('online', reconnect);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') reconnect();
+});
 prepareOffline();
 run(start);

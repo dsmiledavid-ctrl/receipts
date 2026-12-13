@@ -1,5 +1,5 @@
 const prefix = 'receipts:' + self.registration.scope + ':';
-const cacheName = prefix + '1';
+const cacheName = prefix + '2';
 const shell = ['./', './index.html', './style.css', './app.js', './manifest.json',
   './icon-180.png', './icon-192.png', './icon-512.png'];
 

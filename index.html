@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#faf8f2">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; connect-src https://script.google.com https://script.googleusercontent.com; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Receipts</title>
   <link rel="manifest" href="./manifest.json">
   <link rel="icon" href="./icon-192.png">
@@ -15,6 +15,7 @@
 </head>
 <body>
   <div id="offline" role="status"></div>
+  <div id="pairWarning" role="alert"></div>
   <main id="app"></main>
   <div id="notice" role="alert"></div>
   <input id="camera" type="file" accept="image/*" capture="environment" hidden>
