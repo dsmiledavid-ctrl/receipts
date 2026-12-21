@@ -1,4 +1,5 @@
 # 領収書 (Receipts)
 
-A small offline web app: photograph a receipt, tap a job, save the named photo to the phone's Files.
-No server, no uploads — the page cannot connect to the network. Test version.
+A small web app: photograph a receipt, tap a job, done. Photos wait safely offline.
+Without a pairing code nothing is sent anywhere. With one, photos go to the agency's own Google Drive.
+Copies can also be saved to the phone, several at a time. Test version.

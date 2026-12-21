@@ -2,8 +2,15 @@
 
 const LONG_EDGE = 2000;
 const JPEG_QUALITY = 0.8;
-const BUILD = 2;
-const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+const BUILD = 3;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const KEEP_MS = 30 * DAY_MS;
+// Sent photos that were never saved to the phone get a warning before removal,
+// and always stay at least WARN_MS after it was first shown.
+const WARN_MS = 5 * DAY_MS;
+// One warning also covers everything due soon after, so it appears about weekly.
+const BATCH_MS = 12 * DAY_MS;
+const BATCH_PHOTOS = 20;
 
 // All interface copy, including the installed name in manifest.json.
 const copy = {
@@ -23,7 +30,24 @@ const copy = {
   unpairConfirm: ['連携を解除しますか？ 未送信の写真は残ります。同じコードで再連携すると送信できます。', 'Unpair? Unsent photos stay here. Pair with the same code to resume sending.'],
   replacePair: ['連携先を変更しますか？ これまでの未送信の写真は元の連携先にのみ送れます。', 'Change pairing? Earlier unsent photos can only go to the original pairing.'],
   files: ['ファイルにも保存する', 'Also save to Files'],
-  skipped: ['共有なし', 'Sharing off'],
+  skipped: ['スマホに未保存', 'Not saved to phone'],
+  keepOpen: ['送信が終わるまでアプリを開いたままにして、領収書は捨てないでください。', 'Keep the app open and keep the paper receipts until sending finishes.'],
+  noSignal: ['電波がありません。電波のある所でアプリを開いてください。領収書は捨てないでください。', 'No signal. Open the app again when you have one, and keep the paper receipts.'],
+  allSent: ['すべて送信しました', 'All sent'],
+  soon: ['領収書{n}件の写真が、あと{d}日でアプリから消え始めます', 'Photos of {n} receipt(s) start leaving this app in {d} day(s)'],
+  soonNote: ['事務所には送信済みです。スマホにも残したい場合は保存してください。', 'They are already sent to the agency. Save them if you also want copies on this phone.'],
+  soonSave: ['選んで保存', 'Choose and save'],
+  soonSkip: ['保存しない', 'No need'],
+  left: ['あと{d}日でアプリから消えます', 'Leaves this app in {d} day(s)'],
+  select: ['まとめて保存', 'Save several'],
+  photos: ['{n}枚', '{n} photos'],
+  selectTitle: ['保存する写真を選ぶ', 'Choose photos to save'],
+  selectAll: ['まとめて選択', 'Select all'],
+  selectNone: ['選択を解除', 'Clear'],
+  selectSave: ['保存（{n}枚）', 'Save {n} photo(s)'],
+  batchLimit: ['一度に保存できるのは20枚までです', 'Up to 20 photos at a time'],
+  batchFail: ['保存できませんでした。枚数を減らしてお試しください。', 'Could not save. Try fewer photos.'],
+  batchDone: ['保存先で写真を確認してください', 'Check the photos where you saved them'],
   unsent: ['未送信', 'Unsent'],
   unsentCount: ['未送信 {n}件', 'Unsent · {n}'],
   sent: ['送信済み', 'Sent'],
@@ -32,7 +56,7 @@ const copy = {
   reconnect: ['元のコードで再連携してください', 'Pair again with the original code.'],
   noJobs: ['仕事名がありません。事務所に連絡してください。', 'No jobs available. Contact the agency.'],
   limit: ['1件につき20枚までです', 'Up to 20 pages per receipt'],
-  keep: ['未送信・未保存の写真は自動で削除されません。送信と共有が完了すると、写真は30日間残ります。共有しない場合は送信から30日間です。', 'Unsent or unshared photos never expire automatically. Photos stay for 30 days after sending and sharing, or after sending if sharing is off.'],
+  keep: ['未送信の写真は自動で消えません。送信した写真は約30日間アプリに残ります。スマホに保存していない写真は、消える前にお知らせします。', 'Unsent photos are never removed automatically. Sent photos stay in the app for about 30 days, with a warning before unsaved ones go.'],
   title: ['領収書', 'Receipts'],
   setup: ['はじめの設定', 'Get started'],
   name: ['名前', 'Short name'],
@@ -305,14 +329,40 @@ async function clearPages(record, removeRecord) {
   }
 }
 
+// When the full photos may go, or null while they must stay.
+function expiry(item, now) {
+  if (item.expired || !['shared', 'skipped'].includes(item.status)) return null;
+  const sentAt = uploadState(item);
+  if (sentAt === 'unsent') return null;
+  const completed = Math.max(item.sharedAt || 0, sentAt || 0);
+  if (!completed) return null;
+  if (item.status === 'shared') return completed + KEEP_MS;
+  return Math.max(completed + KEEP_MS, (item.warnedAt || now) + WARN_MS);
+}
+
 async function expireShared() {
+  const now = Date.now();
   for (const item of await read('receipts')) {
-    if (item.expired || !['shared', 'skipped'].includes(item.status)) continue;
-    const sentAt = uploadState(item);
-    if (sentAt === 'unsent') continue;
-    const completed = Math.max(item.sharedAt || 0, sentAt || 0);
-    if (completed && Date.now() - completed >= KEEP_MS) await clearPages(item, false);
+    const at = expiry(item, now);
+    if (at !== null && at <= now) await clearPages(item, false);
   }
+}
+
+const daysLeft = (item, now) => Math.max(1, Math.ceil((expiry(item, now) - now) / DAY_MS));
+
+function expiringSoon(now) {
+  const due = records.filter(item => item.status === 'skipped' && !item.dismissed &&
+    expiry(item, now) !== null && expiry(item, now) - now <= BATCH_MS);
+  return due.some(item => expiry(item, now) - now <= WARN_MS) ? due : [];
+}
+
+function updateReceipts(items, fields) {
+  return transaction(['receipts'], 'readwrite', receipts => {
+    for (const item of items) receipts.put({ ...item, ...fields }, item.id);
+  }).then(() => {
+    const ids = new Set(items.map(item => item.id));
+    records = records.map(item => ids.has(item.id) ? { ...item, ...fields } : item);
+  });
 }
 
 function clean(value) {
@@ -498,7 +548,10 @@ function sendQueued(manual = false) {
   if (sending || !agency || agency.invalid || !navigator.onLine) return;
   clearTimeout(retryTimer);
   sending = true;
-  drain(manual).catch(() => {
+  const had = [...deliveries.values()].some(page => !page.sentAt);
+  drain(manual).then(() => {
+    if (had && ![...deliveries.values()].some(page => !page.sentAt)) warn('allSent');
+  }).catch(() => {
     sending = false;
     warn('storage');
     retryTimer = setTimeout(sendQueued, 30000);
@@ -580,6 +633,7 @@ const ReceiptSink = {
       pending.download = !navigator.share || selected.length === 1;
     } else {
       pending.resume = false;
+      if (record.status === 'skipped') pending.status = 'skipped';
     }
     await writeReceipt(pending);
     return pending;
@@ -711,7 +765,8 @@ async function pairDevice() {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', key));
   pair.owner = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
   pair.jobs = jobs;
-  pair.files = agency?.owner === pair.owner ? agency.files : true;
+  pair.files = agency?.owner === pair.owner ? agency.files : false;
+  pair.filesOptIn = true;
   if (!profile) {
     profile = { language, helpSeen: false };
     await JobSource.save(profile);
@@ -792,6 +847,8 @@ function updateDelivery() {
     panel.querySelector('strong').textContent = t('unsentCount', { n: waiting.length });
     const mine = waiting.some(page => page.owner === agency?.owner);
     panel.querySelector('button').hidden = !mine;
+    panel.querySelector('p').textContent = t(navigator.onLine ? 'keepOpen' : 'noSignal');
+    panel.querySelector('p').hidden = !mine;
     panel.querySelector('small').hidden = !waiting.some(page => page.owner !== agency?.owner);
   }
   for (const row of root.querySelectorAll('article[data-id]')) {
@@ -800,19 +857,29 @@ function updateDelivery() {
     const pending = uploadState(records.find(record => record.id === row.dataset.id)) === 'unsent';
     status.textContent = t(pending ? 'unsent' : 'sent');
     status.classList.toggle('danger', pending);
-    row.querySelector('[data-act=remove]').disabled = pending;
+    const remove = row.querySelector('[data-act=remove]');
+    if (remove) remove.disabled = pending;
   }
 }
 
 function home() {
   const pending = records.filter(r => r.status === 'pending').length;
+  const now = Date.now();
+  const soon = expiringSoon(now);
   current = null;
   photos = [];
+  picked = null;
   view('home', `<header>${logo}<h1>${t('title')}</h1>
     <button class="square" data-act="settings" aria-label="${t('settings')}">${icon('settings')}</button></header>
     <section id="delivery" aria-live="polite" hidden>
-      <strong></strong><button data-act="send">${t('send')}</button><small>${t('reconnect')}</small>
+      <strong></strong><button data-act="send">${t('send')}</button><p></p><small>${t('reconnect')}</small>
     </section>
+    ${soon.length ? `<section id="expiring">
+      <strong>${t('soon', { n: soon.length, d: Math.min(...soon.map(item => daysLeft(item, now))) })}</strong>
+      <p>${t('soonNote')}</p>
+      <button data-act="soonSave">${t('soonSave')}</button>
+      <button data-act="soonSkip">${t('soonSkip')}</button>
+    </section>` : ''}
     <section class="actions">
       <button class="primary take" data-act="camera">${icon('camera')}${t('camera')}</button>
       <button class="link" data-act="gallery">${icon('gallery')}${t('gallery')}</button>
@@ -821,6 +888,11 @@ function home() {
       ${pending ? `<strong class="pending">${t('count', {n: pending})}</strong>` : ''}
       ${icon('right')}</button>`);
   updateDelivery();
+  // Start the grace period only once the warning has really been on screen.
+  const fresh = soon.filter(item => !item.warnedAt);
+  if (fresh.length && document.visibilityState === 'visible') {
+    updateReceipts(fresh, { warnedAt: now }).catch(() => warn('storage'));
+  }
 }
 
 function preview(index) {
@@ -872,7 +944,10 @@ function single(downloaded = false) {
 
 function historyList() {
   const entries = records.filter(r => r.status !== 'draft').sort((a, b) => b.created - a.created);
+  const now = Date.now();
+  picked = null;
   view('history', `${header('history')}
+    ${entries.some(item => !item.expired) ? `<button class="link select" data-act="select">${t('select')}</button>` : ''}
     ${entries.some(item => item.status !== 'skipped') || !agency ? `<p>${t('reminder')}</p>` : ''}
     ${entries.length ? '' : `<p class="muted">${t('empty')}</p>`}
     ${entries.map(item => `<article data-id="${item.id}">
@@ -880,6 +955,7 @@ function historyList() {
       <div>${item.paired ? '<strong class="delivery-state"></strong> ' : ''}<strong class="${item.status}">${t(item.status)}</strong>
         <small>${new Date(item.time).toLocaleString(language, {dateStyle:'short', timeStyle:'short'})}</small>
         <p class="filename">${escapeText(filename(item, 0))}</p>
+        ${leaving(item, now)}
         ${item.expired ? '' : `<button disabled data-act="retry">${t(item.status === 'shared' ? 'again' : 'save')}</button>`}
         ${isAndroid && item.status === 'pending' ? `<button disabled data-act="localCopy">${t('download')}</button>` : ''}
       </div>
@@ -913,11 +989,102 @@ function historyList() {
   });
 }
 
+function leaving(item, now) {
+  const at = item.status === 'skipped' ? expiry(item, now) : null;
+  return at !== null && at - now <= BATCH_MS ? `<p class="leaving">${t('left', { d: daysLeft(item, now) })}</p>` : '';
+}
+
+// Batch saving. Selected photos are loaded on selection because the share
+// sheet must open directly from the tap on Save.
+let picked = null;
+const selectable = () => records.filter(item => item.status !== 'draft' && !item.expired)
+  .sort((a, b) => b.created - a.created);
+
+function pickList(ids = []) {
+  const now = Date.now();
+  const entries = selectable();
+  view('history pick', `${header('selectTitle', 'history')}
+    <button class="link select" data-act="pickAll"></button>
+    ${entries.map(item => `<label><article data-id="${item.id}">
+      <img alt="">
+      <div>${item.paired ? '<strong class="delivery-state"></strong> ' : ''}<strong class="${item.status}">${t(item.status)}</strong>
+        <small>${new Date(item.time).toLocaleString(language, {dateStyle:'short', timeStyle:'short'})}${item.count > 1 ? ' · ' + t('photos', { n: item.count }) : ''}</small>
+        <p class="filename">${escapeText(filename(item, 0))}</p>
+        ${leaving(item, now)}
+      </div>
+      <input type="checkbox" data-pick="${item.id}" aria-label="${escapeText(filename(item, 0))}">
+    </article></label>`).join('')}
+    <div class="bar"><button class="primary" data-act="pickSave" disabled></button></div>`);
+  updateDelivery();
+  root.querySelectorAll('article').forEach((row, i) => {
+    row.querySelector('img').src = urlFor(entries[i].thumb);
+  });
+  picked = new Map();
+  pickMany(entries.filter(item => ids.includes(item.id)));
+}
+
+const pickedCount = () => [...picked.keys()].reduce((sum, id) =>
+  sum + records.find(item => item.id === id).count, 0);
+
+function updatePick() {
+  const n = pickedCount();
+  for (const box of root.querySelectorAll('[data-pick]')) box.checked = picked.has(box.dataset.pick);
+  root.querySelector('[data-act=pickAll]').textContent = t(n ? 'selectNone' : 'selectAll');
+  const button = root.querySelector('[data-act=pickSave]');
+  button.textContent = t('selectSave', { n });
+  button.disabled = !n || [...picked.values()].includes(null);
+}
+
+function pickMany(items) {
+  const selection = picked;
+  for (const item of items) {
+    if (selection.has(item.id)) continue;
+    if (pickedCount() + item.count > BATCH_PHOTOS) {
+      warn('batchLimit');
+      break;
+    }
+    selection.set(item.id, null);
+    loadPages(item).then(blobs => {
+      if (selection.has(item.id)) selection.set(item.id, blobs);
+    }, () => {
+      selection.delete(item.id);
+      warn('storage');
+    }).then(() => { if (picked === selection) updatePick(); });
+  }
+  updatePick();
+}
+
+// Nothing may be awaited before navigator.share: iOS needs the live tap.
+async function pickSave() {
+  const items = [...picked].map(([id, blobs]) => ({ item: records.find(r => r.id === id), blobs }));
+  const files = items.flatMap(({ item, blobs }) => ReceiptSink.files(item, blobs));
+  if (navigator.share && (!navigator.canShare || navigator.canShare({ files }))) {
+    try {
+      await navigator.share({ files });
+    } catch (error) {
+      if (error?.name !== 'AbortError') warn('batchFail');
+      return;
+    }
+  } else if (!navigator.share) {
+    for (const { item, blobs } of items) {
+      blobs.forEach((blob, next) => ReceiptSink.download({ ...item, next }, blobs));
+    }
+    if (!confirm(t('verify'))) return;
+  } else {
+    return warn('batchFail');
+  }
+  await updateReceipts(items.map(({ item }) => item), {
+    status: 'shared', sharedAt: Date.now(), next: 0, single: false, resume: false, download: false
+  });
+  historyList();
+  warn('batchDone');
+}
+
 let messageTimer;
 function warn(key) {
   clearTimeout(messageTimer);
   notice.textContent = t(key);
-  if (['paired', 'copied', 'sending'].includes(key)) {
+  if (['paired', 'copied', 'sending', 'allSent', 'batchDone', 'batchLimit'].includes(key)) {
     messageTimer = setTimeout(() => { notice.textContent = ''; }, 3000);
   }
 }
@@ -1067,6 +1234,19 @@ async function act(button) {
       else sendQueued(true);
       break;
     case 'history': return historyList();
+    case 'select': return pickList();
+    case 'soonSave': return pickList(expiringSoon(Date.now()).map(item => item.id));
+    case 'soonSkip':
+      await updateReceipts(expiringSoon(Date.now()), { dismissed: true });
+      return home();
+    case 'pickAll':
+      if (picked.size) {
+        picked.clear();
+        return updatePick();
+      }
+      // Photos that are not on the phone yet come first.
+      return pickMany(selectable().sort((a, b) => (a.status === 'shared') - (b.status === 'shared')));
+    case 'pickSave': return pickSave();
     case 'localCopy':
       photos = readyPages.get(item.id);
       current = { ...item, single: true, download: true };
@@ -1097,6 +1277,12 @@ async function act(button) {
 }
 
 root.addEventListener('change', event => {
+  const id = event.target.dataset.pick;
+  if (id && picked) {
+    if (event.target.checked) return pickMany([records.find(item => item.id === id)]);
+    picked.delete(id);
+    return updatePick();
+  }
   if (event.target.id !== 'files') return;
   run(async () => {
     const previous = agency.files;
@@ -1107,6 +1293,7 @@ root.addEventListener('change', event => {
       event.target.checked = agency.files = previous;
       throw error;
     }
+    if (agency.files && !profile.helpSeen) help(true);
   });
 });
 
@@ -1152,6 +1339,12 @@ async function start() {
   db = await openDatabase();
   profile = await JobSource.load();
   agency = await read('settings', 'agency');
+  // Version 2 saved to Files by default. Switch that off once; the setting stays.
+  if (agency && !agency.filesOptIn) {
+    await patchAgency(agency, { files: false, filesOptIn: true });
+    agency.files = false;
+    agency.filesOptIn = true;
+  }
   setLanguage(profile?.language ?? 'ja');
   for (const page of await read('outbox')) deliveries.set(keyOf(page), page);
   await expireShared();
@@ -1159,6 +1352,8 @@ async function start() {
   await resume();
   if (incoming) openPairLink(incoming);
   reconnect();
+  // Best effort: ask the system not to clear this app's data when space is low.
+  navigator.storage?.persist?.().catch(() => {});
 }
 
 async function resume() {
@@ -1172,7 +1367,7 @@ async function resume() {
     if (current.status === 'draft') return review();
     return single();
   }
-  if (!profile.helpSeen) return help(true);
+  if (!profile.helpSeen && (!agency || agency.files)) return help(true);
   home();
 }
 
@@ -1189,9 +1384,13 @@ window.addEventListener('hashchange', () => {
   const link = takeLink();
   if (link && !busy) openPairLink(link);
 });
-window.addEventListener('online', reconnect);
+window.addEventListener('online', () => { updateDelivery(); reconnect(); });
+window.addEventListener('offline', updateDelivery);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') reconnect();
+  if (document.visibilityState !== 'visible') return;
+  // An installed app can stay open for days. Refresh the warning on return.
+  if (!busy && root.classList.contains('home')) home();
+  reconnect();
 });
 prepareOffline();
 run(start);

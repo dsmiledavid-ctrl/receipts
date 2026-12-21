@@ -208,3 +208,23 @@ article .pending ~ button { background: var(--amber); border-color: transparent;
 #delivery small { width: 100%; color: inherit; }
 [hidden] { display: none !important; }
 .delivery-state { display: block; }
+#delivery p { width: 100%; font-size: .92rem; line-height: 1.5; }
+#expiring {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 14px;
+  background: #fff3d9;
+  border: 2px solid var(--amber);
+  border-radius: 16px;
+}
+#expiring strong, #expiring p { width: 100%; }
+#expiring p { font-size: .92rem; line-height: 1.5; }
+#expiring button { flex: 1; background: white; border: 1px solid var(--edge); }
+#expiring button:first-of-type { background: var(--amber); border-color: transparent; }
+.leaving { color: #8a5200; font-size: .88rem; font-weight: 650; }
+.link.select { margin: 0 0 12px auto; background: white; border: 1px solid var(--edge); }
+.pick label { display: block; font-weight: 400; cursor: pointer; }
+.pick article input { appearance: auto; -webkit-appearance: checkbox; width: 28px; height: 28px; align-self: center; justify-self: center; accent-color: var(--ink); }
+.bar { position: sticky; bottom: 0; padding: 12px 0 max(12px, env(safe-area-inset-bottom)); background: var(--paper); }
