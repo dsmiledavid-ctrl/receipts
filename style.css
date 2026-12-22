@@ -99,6 +99,11 @@ footer { justify-content: space-between; border-top: 1px dashed #c9c7bc; margin-
 footer button { font-size: .83rem; }
 .intro p { margin: 12px 0; }
 .intro .primary { margin-top: 30px; }
+.intro > label { display: block; margin: 12px 0; }
+.steps { margin: 24px 0 0; padding-left: 1.5em; font-weight: 650; }
+.steps li { margin-bottom: 22px; padding-left: 6px; }
+.steps p { margin: 0; }
+.steps .primary { margin-top: 12px; }
 .destination, .drawing {
   background: white;
   border-radius: 21px;
@@ -228,3 +233,26 @@ article .pending ~ button { background: var(--amber); border-color: transparent;
 .pick label { display: block; font-weight: 400; cursor: pointer; }
 .pick article input { appearance: auto; -webkit-appearance: checkbox; width: 28px; height: 28px; align-self: center; justify-self: center; accent-color: var(--ink); }
 .bar { position: sticky; bottom: 0; padding: 12px 0 max(12px, env(safe-area-inset-bottom)); background: var(--paper); }
+
+/* wgi.jp look (proposal): purple band, orange actions, thin orange rules, small corners. Append to the app's style.css. */
+:root { --paper: #fff; --ink: #191919; --muted: #5f5a64; --edge: #dcd5e3; --amber: #e28b34; --purple: #7c43ad;
+  font-family: Lato, "Yu Gothic", YuGothic, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+button, input, textarea { border-radius: 6px; }
+main > header, .home > header, .review > header, .history > header, header { background: var(--purple); color: #fff;
+  margin: calc(-1 * max(20px, env(safe-area-inset-top))) -22px 24px; padding: max(16px, env(safe-area-inset-top)) 22px 16px; border-bottom: 5px solid var(--amber); }
+header button:active { background: #663394; }
+.review header { margin-bottom: 18px; }
+.review header button { color: var(--ink); border-color: transparent; }
+.logo { border-radius: 10px; box-shadow: 0 0 0 2px #fff; }
+.primary { box-shadow: none; } .primary:active { background: #cf7a25; }
+.take { border-radius: 10px; box-shadow: 0 6px 18px #7c43ad2e; }
+.destination, .drawing, .crop, #delivery:not([hidden]), #expiring { border-radius: 8px; }
+.row, .jobs button { box-shadow: none; border-radius: 6px; }
+.row { border: 0; border-top: 1px solid var(--amber); border-bottom: 1px solid var(--amber); border-radius: 0; }
+.row > svg, .jobs svg { color: var(--purple); }
+.jobs .last { border-color: var(--purple); box-shadow: inset 0 0 0 1px var(--purple); }
+article, footer { border-top: 1px solid var(--amber); }
+article img { border-radius: 3px; }
+#expiring { background: #fff4e8; }
+button:focus-visible, input:focus, textarea:focus { outline-color: var(--purple); }
+@media (max-width: 360px) { header { margin-inline: -14px; padding-inline: 14px; } }

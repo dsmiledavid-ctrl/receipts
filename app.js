@@ -2,7 +2,7 @@
 
 const LONG_EDGE = 2000;
 const JPEG_QUALITY = 0.8;
-const BUILD = 3;
+const BUILD = 4;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const KEEP_MS = 30 * DAY_MS;
 // Sent photos that were never saved to the phone get a warning before removal,
@@ -18,7 +18,11 @@ const copy = {
   pair: ['連携する', 'Pair'],
   pairing: ['連携中…', 'Connecting…'],
   paired: ['連携しました', 'Paired'],
-  copyLink: ['このコードをコピーして、ホーム画面のアプリの『設定 → 連携コードを貼り付け』に貼ってください', 'Copy this link, open the app on your Home Screen and choose Settings → Paste pairing code.'],
+  welcome: ['届いたコードを貼り付けてください', 'Paste the code you received'],
+  noCode: ['コードなしで使う', 'Use without a code'],
+  copyCode: ['コードをコピーします。', 'Copy your code.'],
+  addIcon: ['共有ボタンから「ホーム画面に追加」を選びます。', 'Tap Share and choose Add to Home Screen.'],
+  openIcon: ['追加したアイコンを開いて、コードを貼り付けます。', 'Open the new icon and paste the code.'],
   copy: ['コピー', 'Copy'],
   copied: ['コピーしました', 'Copied'],
   copyError: ['コピーできませんでした。元のリンクをコピーしてください。', 'Could not copy. Copy the original link instead.'],
@@ -738,14 +742,28 @@ function pairScreen(link = null) {
     return;
   }
   if (link && isIOS && !standalone) {
-    view('intro', `${logo}<p>${t('copyLink')}</p>
-      <button class="primary" data-act="copy">${t('copy')}</button>`);
+    // This page and the Home Screen app do not share storage: the code is carried over by hand.
+    view('intro', `${logo}<h1>${t('setup')}</h1>
+      <ol class="steps"><li><p>${t('copyCode')}</p>
+        <button class="primary" data-act="copy">${t('copy')}</button></li>
+        <li><p>${t('addIcon')}</p></li><li><p>${t('openIcon')}</p></li></ol>`);
     return;
   }
+  if (!link && !agency && !profile?.jobs) return welcome();
   view('intro', `${header('paste', link ? 'resume' : 'settings')}
     ${link ? `<p>${escapeText(decodePair(link).name)}</p>` :
       `<input id="code" type="password" aria-label="${t('paste')}" autocomplete="off" spellcheck="false">`}
     <button class="primary" data-act="pair">${t('pair')}</button>`);
+}
+
+// First opening without a code link: the code box comes first, local use is the exception.
+function welcome() {
+  view('intro', `${logo}<h1>${t('setup')}</h1>
+    <label for="code">${t('welcome')}</label>
+    <input id="code" type="password" autocomplete="off" spellcheck="false">
+    <button class="primary" data-act="pair">${t('pair')}</button>
+    <button data-act="local" class="link">${t('noCode')}</button>
+    <footer><small>v${BUILD}</small><button data-act="language">${t('language')}</button></footer>`);
 }
 
 async function pairDevice() {
@@ -1192,8 +1210,14 @@ async function act(button) {
       }
       break;
     case 'settings': return settings();
+    case 'local': return settings();
     case 'home': return home();
     case 'language': {
+      if (!agency && !root.querySelector('form')) {
+        setLanguage(language === 'ja' ? 'en' : 'ja');
+        welcome();
+        break;
+      }
       const values = agency ? profile : formValues();
       setLanguage(language === 'ja' ? 'en' : 'ja');
       settings(values);
@@ -1359,7 +1383,7 @@ async function start() {
 async function resume() {
   if (!agency && !profile?.jobs) {
     if (isIOS && !standalone) return install();
-    return settings();
+    return welcome();
   }
   current = records.find(item => item.status === 'draft') || records.find(item => item.resume);
   if (current) {
