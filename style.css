@@ -256,3 +256,84 @@ article img { border-radius: 3px; }
 #expiring { background: #fff4e8; }
 button:focus-visible, input:focus, textarea:focus { outline-color: var(--purple); }
 @media (max-width: 360px) { header { margin-inline: -14px; padding-inline: 14px; } }
+
+/* Version 5: payment, last look, no receipt, corrections. */
+.jobs.grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.jobs.grid button { font-size: 1.02rem; line-height: 1.3; min-height: 56px; padding: 8px 12px; }
+.jobs.grid svg { display: none; }
+.jobs.grid button { justify-content: center; text-align: center; }
+.jobs h2, .jobs > p { grid-column: 1 / -1; }
+.jobs h2 { font-size: .85rem; color: var(--muted); margin: 0; }
+.jobs h2:not(:first-child) { margin-top: 8px; }
+.none h1, .payment h1 { font-size: 1.1rem; margin: 24px 0 12px; }
+.chosen { padding: 12px 0; border-bottom: 1px solid var(--amber); line-height: 1.4; }
+.chosen small { display: block; }
+.chosen strong { display: block; font-size: 1.5rem; }
+.chosen.day strong { font-size: 1.1rem; }
+label.day { position: relative; display: flex; align-items: center; gap: 12px; min-height: 48px; font-weight: 400; border-bottom: 1px solid var(--amber); }
+label.day strong { text-decoration: underline; text-underline-offset: 4px; }
+/* The phone's own date picker opens from anywhere on the line. */
+label.day input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+label.day input::-webkit-calendar-picker-indicator { position: absolute; inset: 0; width: 100%; height: 100%; }
+label.day:focus-within { outline: 3px solid var(--purple); outline-offset: 2px; }
+.days { display: flex; gap: 10px; }
+.days button { flex: 1; background: white; border: 1px solid var(--edge); }
+.days [aria-pressed=true] { border-color: var(--purple); box-shadow: inset 0 0 0 1px var(--purple); }
+.pays { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 12px; }
+.pays button { flex-direction: column; gap: 2px; min-height: 104px; font-size: 1.2rem; background: white; border: 2px solid var(--purple); }
+.undo { width: 100%; min-height: 60px; margin: 24px 0 14px; font-size: 1.12rem; background: white; border: 2px solid var(--ink); }
+.count { margin-top: 24px; text-align: center; font-weight: 650; font-variant-numeric: tabular-nums; }
+.bar-time { height: 6px; margin-top: 8px; background: var(--edge); border-radius: 3px; overflow: hidden; }
+.bar-time i { display: block; height: 100%; background: var(--purple); transform-origin: left; animation: drain 5s linear forwards; }
+@keyframes drain { to { transform: scaleX(0); } }
+.home .row + .row { border-top: 0; }
+.wrong .jobs, .wrong label:not(.day) { margin-top: 20px; display: grid; }
+.wrong textarea { width: 100%; padding: 14px; margin-top: 8px; background: white; border: 1px solid #babbb5; font-weight: 400; }
+.wrong .primary { margin-top: 20px; }
+.change { margin-top: 16px; font-size: 1.15rem; font-weight: 650; }
+.facts { font-size: .88rem; line-height: 1.5; color: var(--muted); }
+.fixed { color: var(--ink); }
+.noimg { display: grid; place-items: center; height: 76px; color: var(--purple); border: 1px solid var(--edge); border-radius: 3px; }
+
+/* Version 5 look. One accent colour; lines and page in pale purple; every job has its own colour. */
+:root { --accent: #ce0080; --press: #a80069; --band: linear-gradient(105deg, #6b35a0 0%, #7c43ad 45%, #ce0080 130%);
+  --paper: #f7f3fb; --line: #e3d8ee; --edge: #e3d8ee; }
+main > header, .home > header, .review > header, .history > header, header { background: var(--band); border-bottom: 0; border-radius: 0 0 22px 22px; box-shadow: 0 6px 18px #7c43ad33; }
+.primary { background: var(--accent); color: #fff; border-radius: 14px; box-shadow: 0 5px 14px color-mix(in srgb, var(--accent) 35%, transparent); }
+.primary:active { background: var(--press); }
+.take { border-radius: 26px; background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 88%, #fff), var(--accent)); box-shadow: 0 10px 26px color-mix(in srgb, var(--accent) 38%, transparent); }
+.actions .link { color: var(--purple); }
+.row { background: #fff; border: 1px solid var(--line); border-radius: 14px; margin-top: 10px; box-shadow: 0 2px 8px #7c43ad14; }
+.home .row + .row { border-top: 1px solid var(--line); }
+article, footer { border-top-color: var(--line); }
+.review header button { background: #ffffff24; color: #fff; border: 1px solid #ffffff66; border-radius: 12px; }
+.crop { border: 6px solid #fff; border-radius: 18px; box-shadow: 0 6px 20px #4b1f7426; }
+.caption { color: var(--purple); font-weight: 650; margin-bottom: 20px; }
+.caption strong { background: #fff; border: 1px solid var(--line); border-radius: 99px; padding: 1px 12px; }
+.review h1, .none h1, .payment h1 { color: #4a2470; }
+.jobs h2 { color: var(--purple); letter-spacing: .04em; }
+.jobs.grid button { justify-content: flex-start; text-align: left; gap: 10px; padding: 8px 10px; background: #fff; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 2px 8px #7c43ad17; }
+.jobs.grid .last { min-height: 66px; border: 2px solid #c9b2de; box-shadow: 0 3px 10px #7c43ad24; }
+.chip { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 11px; color: #fff; font: 700 1rem/1 inherit; font-style: normal; background: var(--tint); }
+.last .chip { width: 40px; height: 40px; font-size: 1.15rem; }
+.tint0 { --tint: #7c43ad; } .tint1 { --tint: #ce0080; } .tint2 { --tint: #14757d; } .tint3 { --tint: #b8560b; } .tint4 { --tint: #3b5fc0; }
+.tint5 { --tint: #3a7d49; } .tint6 { --tint: #c22a2a; } .tint7 { --tint: #54606e; } .tint8 { --tint: #86621a; } .tint9 { --tint: #2b2f77; }
+.chosen { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 2px 8px #7c43ad14; }
+.chosen strong .chip { margin-right: 10px; vertical-align: 4px; }
+label.day { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 0 14px; }
+.pays button { border-radius: 16px; border: 2px solid #c9b2de; box-shadow: 0 3px 10px #7c43ad24; }
+.undo { border-radius: 14px; border: 2px solid var(--purple); color: var(--purple); }
+.bar-time i { background: var(--accent); }
+.jobs button { line-break: strict; word-break: auto-phrase; }
+.payment > header, .last > header { justify-content: center; }
+.payment header h1, .last header h1 { color: #fff; margin: 0; font-size: 1.28rem; }
+.pays { margin-top: 20px; }
+.pays button { min-height: 132px; }
+.pays svg { width: 38px; height: 38px; margin-bottom: 6px; color: var(--accent); stroke-width: 1.6; }
+.last .chosen strong svg { width: 30px; height: 30px; margin-right: 10px; vertical-align: -5px; color: var(--accent); }
+.none header h1 { color: #fff; margin: 0; font-size: 1.28rem; }
+.days { margin-bottom: 12px; }
+.days button { border-radius: 14px; border-color: var(--line); }
+.jobs button { border-radius: 14px; }
+.jobs.grid button { font-size: .94rem; gap: 8px; padding-inline: 9px; }
+article div button, .link.select { border-radius: 12px; }

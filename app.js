@@ -2,7 +2,7 @@
 
 const LONG_EDGE = 2000;
 const JPEG_QUALITY = 0.8;
-const BUILD = 4;
+const BUILD = 5;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const KEEP_MS = 30 * DAY_MS;
 // Sent photos that were never saved to the phone get a warning before removal,
@@ -11,6 +11,11 @@ const WARN_MS = 5 * DAY_MS;
 // One warning also covers everything due soon after, so it appears about weekly.
 const BATCH_MS = 12 * DAY_MS;
 const BATCH_PHOTOS = 20;
+// The Sheet program that understands payment type, "no receipt" and corrections.
+// With an older one the app works as in version 4, so either side can be updated first.
+const PROGRAM = 4;
+const HOLD_SECONDS = 5;
+const RECENT_JOBS = 4;
 
 // All interface copy, including the installed name in manifest.json.
 const copy = {
@@ -112,6 +117,34 @@ const copy = {
   verify: ['端末にファイルがあるか確認してください。', 'Check that the file is on your device.'],
   verified: ['ファイルを確認しました', 'I found the file'],
   decode: ['写真を読み込めません。もう一度お試しください。', 'Could not read the photo. Please try again.'],
+  theJob: ['仕事', 'Job'],
+  paid: ['支払い', 'Payment'],
+  payment: ['支払い方法は？', 'How was it paid?'],
+  payCard: ['会社カード', 'Company card'],
+  payOwn: ['立替', 'Own money'],
+  payOwnNote: ['現金・PayPay', 'Cash or PayPay'],
+  noReceipt: ['領収書なし', 'No receipt'],
+  noReceiptHome: ['領収書なし（無料駐車）', 'No receipt (free parking)'],
+  receiptDate: ['日付', 'Date'],
+  today: ['今日', 'Today'],
+  yesterday: ['昨日', 'Yesterday'],
+  recent: ['最近の仕事', 'Recent jobs'],
+  otherJobs: ['ほかの仕事', 'Other jobs'],
+  goBack: ['もどる', 'Back'],
+  sendIn: ['{n}秒後に送信します', 'Sending in {n} s'],
+  sendNow: ['今すぐ送信', 'Send now'],
+  saveSend: ['保存して送信', 'Save and send'],
+  wrong: ['まちがいを知らせる', 'Something’s wrong'],
+  wrongTitle: ['どこがちがいますか？', 'What is wrong?'],
+  wrongJob: ['仕事がちがう', 'Wrong job'],
+  wrongPay: ['支払い方法がちがう', 'Wrong payment'],
+  wrongOther: ['その他（コメント）', 'Something else (comment)'],
+  rightJob: ['正しい仕事は？', 'Which job is right?'],
+  rightPay: ['正しい支払い方法は？', 'Which payment is right?'],
+  comment: ['コメント', 'Comment'],
+  optional: ['なくてもOK', 'optional'],
+  commentNeeded: ['コメントを入力してください', 'Please write a comment.'],
+  fixSent: ['修正を送信します', 'Sending the correction'],
   storage: ['記録できません。空き容量を確認し、領収書は手元に残してください。', 'Could not store changes. Check free space and keep the paper receipt.'],
   wait: ['オフラインの準備中…', 'Preparing for offline use…'],
   offlineError: ['オフラインの準備ができません。通信を確認して開き直してください。', 'Offline setup failed. Check your connection and reopen the app.']
@@ -250,7 +283,7 @@ const JobSource = {
     if (result?.error === 'bad_token') return 'revoked';
     if (result?.ok !== true || result.v !== 1 || !Array.isArray(result.jobs) ||
         !result.jobs.every(job => typeof job === 'string' && job.trim())) return null;
-    return result.jobs;
+    return { jobs: result.jobs, program: Number(result.program) || 0 };
   },
 
   async refresh() {
@@ -258,16 +291,21 @@ const JobSource = {
     if (!pair || !navigator.onLine || jobsRequest === pair) return;
     jobsRequest = pair;
     try {
-      const jobs = await this.fetch(pair);
-      if (pair !== agency || !jobs) return;
-      if (jobs === 'revoked') return await invalidate(pair);
+      const answer = await this.fetch(pair);
+      if (pair !== agency || !answer) return;
+      if (answer === 'revoked') return await invalidate(pair);
+      const { jobs, program } = answer;
       const changed = JSON.stringify(pair.jobs) !== JSON.stringify(jobs);
-      if (!changed && !pair.invalid) return;
+      const upgraded = (pair.program || 0) !== program;
+      if (!changed && !upgraded && !pair.invalid) return;
       pair.jobs = jobs;
+      pair.program = program;
       pair.invalid = false;
       updateWarning();
+      // Never move the buttons under a finger: only the plain job list is redrawn.
       if (changed && root.classList.contains('review')) showJobs();
-      await patchAgency(pair, { jobs, invalid: false });
+      if (upgraded && !busy && root.classList.contains('home')) home();
+      await patchAgency(pair, { jobs, program, invalid: false });
     } finally {
       if (jobsRequest === pair) jobsRequest = null;
     }
@@ -318,17 +356,27 @@ function uploadState(record) {
   return sentAt;
 }
 
+// Corrections wait in the same outbox as the photos, under numbers no photo can have.
+const FIRST_FIX = 1000;
+const corrections = record => [...deliveries.values()].filter(entry => entry.id === record.id && entry.index >= FIRST_FIX);
+function waiting(record) {
+  return uploadState(record) === 'unsent' || corrections(record).some(entry => !entry.sentAt);
+}
+
 async function clearPages(record, removeRecord) {
-  if (uploadState(record) === 'unsent') return;
+  if (uploadState(record) === 'unsent' || (removeRecord && waiting(record))) return;
+  const notes = corrections(record);
   const range = IDBKeyRange.bound([record.id, 0], [record.id, record.count - 1]);
   await transaction(['receipts', 'pages', 'outbox'], 'readwrite', (receipts, pages, outbox) => {
     pages.delete(range);
     if (removeRecord) {
       receipts.delete(record.id);
       outbox.delete(range);
+      for (const entry of notes) outbox.delete([entry.id, entry.index]);
     } else receipts.put({ ...record, expired: true }, record.id);
   });
   if (removeRecord) {
+    for (const entry of notes) deliveries.delete(keyOf(entry));
     for (let index = 0; index < record.count; index++) deliveries.delete(keyOf({ id: record.id, index }));
   }
 }
@@ -498,6 +546,17 @@ async function enqueue(record, owner) {
   sendQueued();
 }
 
+// What the Sheet is told. A photo carries its data; "no receipt" and corrections are only text.
+async function message(page, receipt) {
+  if (page.fix) return { action: 'fix', ...page.fix };
+  const facts = { job: receipt.job, takenAt: receipt.takenAt, date: receipt.date, pay: receipt.pay };
+  if (receipt.kind === 'none') return { action: 'none', ...facts };
+  return {
+    action: 'upload', page: page.index + 1, pages: receipt.count, ...facts,
+    fileName: filename(receipt, page.index), data: await base64JPEG(await read('pages', [page.id, page.index]))
+  };
+}
+
 async function upload(page, pair) {
   const key = [page.id, page.index];
   const receipt = await read('receipts', page.id);
@@ -506,7 +565,7 @@ async function upload(page, pair) {
     updateDelivery();
     return;
   }
-  const data = await base64JPEG(await read('pages', key));
+  const content = await message(page, receipt);
   if (pair !== agency || pair.invalid) return;
   const active = await read('settings', 'agency');
   if (pair !== agency || pair.invalid) return;
@@ -520,11 +579,7 @@ async function upload(page, pair) {
   const response = await requestJSON(pair.url, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({
-      v: 1, action: 'upload', token: pair.token, receiptId: page.id,
-      page: page.index + 1, pages: receipt.count, job: receipt.job,
-      takenAt: receipt.takenAt, fileName: filename(receipt, page.index), data
-    })
+    body: JSON.stringify({ v: 1, token: pair.token, receiptId: page.id, ...content })
   });
   if (response?.error === 'bad_token') return invalidate(pair);
   const update = { ...page };
@@ -567,7 +622,9 @@ async function drain(manual) {
   // later pages. The deadlines survive a restart and manual Send can retry now.
   const forced = new Set(manual ? deliveries.keys() : []);
   while (agency && !agency.invalid && navigator.onLine) {
-    const waiting = [...deliveries.values()].filter(p => !p.sentAt && p.owner === agency.owner);
+    const unsent = [...deliveries.values()].filter(p => !p.sentAt && p.owner === agency.owner);
+    // A correction goes only after its receipt, or the Sheet has no row to put it on.
+    const waiting = unsent.filter(p => !p.fix || !unsent.some(q => q.id === p.id && !q.fix));
     if (!waiting.length) break;
     const ready = waiting.find(p => forced.has(keyOf(p)) || !p.retryAt || p.retryAt <= Date.now());
     if (!ready) {
@@ -579,6 +636,21 @@ async function drain(manual) {
     await upload(ready, agency);
   }
   sending = false;
+}
+
+async function sendFix(item, fix) {
+  const index = Math.max(FIRST_FIX - 1, ...corrections(item).map(entry => entry.index)) + 1;
+  const owner = deliveries.get(keyOf({ id: item.id, index: 0 })).owner;
+  const { from, to, ...rest } = fix;
+  const entry = { id: item.id, index, owner, fix: { ...rest, at: localISO(Date.now()) } };
+  const updated = { ...item, fixes: [...(item.fixes || []), { field: fix.field, value: fix.value, comment: fix.comment, from, to }] };
+  await transaction(['outbox', 'receipts'], 'readwrite', (outbox, receipts) => {
+    outbox.add(entry, [entry.id, entry.index]);
+    receipts.put(updated, updated.id);
+  });
+  records = records.map(record => record.id === updated.id ? updated : record);
+  deliveries.set(keyOf(entry), entry);
+  sendQueued();
 }
 
 async function reconnect() {
@@ -604,12 +676,13 @@ const ReceiptSink = {
   save(record, blobs) {
     if (!agency) return this.share(record, blobs);
     record.paired = true;
-    record.status = agency.files ? 'pending' : 'skipped';
+    const files = agency.files && record.kind !== 'none';
+    record.status = files ? 'pending' : 'skipped';
     record.takenAt = record.takenAt || localISO(record.time);
     // Issue every IDB write before sharing. Awaiting the transaction here
     // would risk losing activation. Uploads start only after commit.
     const committed = enqueue(record, agency.owner);
-    if (agency.files) return this.share(record, blobs, committed);
+    if (files) return this.share(record, blobs, committed);
     return committed.then(() => record);
   },
 
@@ -674,6 +747,7 @@ const offline = document.querySelector('#offline');
 let profile, records = [], current, photos = [], replacing = false;
 let unwrittenPage;
 let busy = false, helpAfterSetup = false;
+let holdTimer, fixing;
 let offlineMessage = '';
 const urls = [];
 const readyPages = new Map();
@@ -681,6 +755,9 @@ let observer;
 
 const paths = {
   settings: '<path d="M9 4l1-2h4l1 2 2 1 2-.3 2 3.5-1.3 1.7v4.2l1.3 1.7-2 3.5-2-.3-2 1-1 2h-4l-1-2-2-1-2 .3-2-3.5 1.3-1.7V9.9L3 8.2l2-3.5L7 5z"/><circle cx="12" cy="12" r="3.5"/>',
+  card: '<rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M2 10h20M6 15h4"/>',
+  coin: '<circle cx="12" cy="12" r="9.5"/><path d="M8 7l4 5 4-5M12 12v6M8.5 13h7M8.5 15.5h7"/>',
+  parking: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9.5 17V7h3.5a3 3 0 0 1 0 6H9.5"/>',
   camera: '<path d="M3.5 6.5h3l2-3h7l2 3h3A1.5 1.5 0 0 1 22 8v11a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 19V8a1.5 1.5 0 0 1 1.5-1.5z"/><circle cx="12" cy="13" r="4.3"/><path d="M18.5 9.5h.1"/>',
   gallery: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="M3 17l5-5 4 4 5-6 4 5"/>',
   history: '<path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2"/>',
@@ -708,6 +785,7 @@ function urlFor(blob) {
 
 function view(name, html) {
   observer?.disconnect();
+  clearTimeout(holdTimer);
   readyPages.clear();
   urls.splice(0).forEach(url => URL.revokeObjectURL(url));
   notice.textContent = '';
@@ -775,14 +853,15 @@ async function pairDevice() {
   warn('pairing');
   const ping = await requestJSON(pair.url + '?action=ping');
   if (ping?.ok !== true || ping.v !== 1) return warn('pairError');
-  const jobs = await JobSource.fetch(pair);
-  if (!jobs || jobs === 'revoked') return warn(jobs || 'pairError');
+  const answer = await JobSource.fetch(pair);
+  if (!answer || answer === 'revoked') return warn(answer || 'pairError');
 
   // Outbox records carry a one-way pairing identity, never credentials.
   const key = new TextEncoder().encode(JSON.stringify([pair.url, pair.token]));
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', key));
   pair.owner = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
-  pair.jobs = jobs;
+  pair.jobs = answer.jobs;
+  pair.program = answer.program;
   pair.files = agency?.owner === pair.owner ? agency.files : false;
   pair.filesOptIn = true;
   if (!profile) {
@@ -872,7 +951,7 @@ function updateDelivery() {
   for (const row of root.querySelectorAll('article[data-id]')) {
     const status = row.querySelector('.delivery-state');
     if (!status) continue;
-    const pending = uploadState(records.find(record => record.id === row.dataset.id)) === 'unsent';
+    const pending = waiting(records.find(record => record.id === row.dataset.id));
     status.textContent = t(pending ? 'unsent' : 'sent');
     status.classList.toggle('danger', pending);
     const remove = row.querySelector('[data-act=remove]');
@@ -887,6 +966,7 @@ function home() {
   current = null;
   photos = [];
   picked = null;
+  fixing = null;
   view('home', `<header>${logo}<h1>${t('title')}</h1>
     <button class="square" data-act="settings" aria-label="${t('settings')}">${icon('settings')}</button></header>
     <section id="delivery" aria-live="polite" hidden>
@@ -902,6 +982,7 @@ function home() {
       <button class="primary take" data-act="camera">${icon('camera')}${t('camera')}</button>
       <button class="link" data-act="gallery">${icon('gallery')}${t('gallery')}</button>
     </section>
+    ${modern() ? `<button class="row" data-act="none">${icon('parking')}${t('noReceiptHome')}${icon('right')}</button>` : ''}
     <button class="row" data-act="history">${icon('history')}${t('history')}
       ${pending ? `<strong class="pending">${t('count', {n: pending})}</strong>` : ''}
       ${icon('right')}</button>`);
@@ -939,11 +1020,180 @@ function review() {
   preview(current.count - 1);
 }
 
+const modern = () => agency?.program >= PROGRAM;
+// Every job keeps one colour and its first letter on all screens, so a wrong tap shows at a glance.
+// The colours are given out in the list's order and remembered, so no two jobs share one until all are used.
+const TINTS = 10;
+function tint(job) {
+  const tints = profile.tints ||= {};
+  for (const name of [...(agency?.jobs ?? []), job]) {
+    if (Object.hasOwn(tints, name)) continue;
+    const taken = Array(TINTS).fill(0);
+    for (const other of agency?.jobs ?? []) if (Object.hasOwn(tints, other)) taken[tints[other]]++;
+    tints[name] = taken.indexOf(Math.min(...taken));
+  }
+  return tints[job];
+}
+const chip = job => `<i class="chip tint${tint(job)}" aria-hidden="true">${escapeText([...job][0].toUpperCase())}</i>`;
+const jobButton = (job, last) => `<button data-act="job" data-job="${escapeText(job)}" class="${last ? 'last' : ''}">${modern() ? `${chip(job)}<span>${escapeText(job)}</span>` : escapeText(job)}${icon('right')}</button>`;
+
+// Two columns and the last used jobs on top, so ten jobs need no scrolling.
+function jobList(jobs) {
+  if (!jobs.length) return `<p>${t('noJobs')}</p>`;
+  if (!modern()) return jobs.map(job => jobButton(job, job === profile.last)).join('');
+  const recent = jobs.length > RECENT_JOBS ? (profile.recent || []).filter(job => jobs.includes(job)).slice(0, RECENT_JOBS) : [];
+  const rest = jobs.filter(job => !recent.includes(job));
+  if (!recent.length) return jobs.map(job => jobButton(job, job === profile.last)).join('');
+  return `<h2>${t('recent')}</h2>${recent.map(job => jobButton(job, true)).join('')}
+    <h2>${t('otherJobs')}</h2>${rest.map(job => jobButton(job)).join('')}`;
+}
+
 function showJobs() {
-  const jobs = agency?.jobs ?? profile.jobs;
-  root.querySelector('.jobs').innerHTML = jobs.map(job =>
-    `<button data-act="job" class="${job === profile.last ? 'last' : ''}">${escapeText(job)}${icon('right')}</button>`
-  ).join('') || `<p>${t('noJobs')}</p>`;
+  const box = root.querySelector('.jobs');
+  box.classList.toggle('grid', modern());
+  const known = Object.keys(profile.tints || {}).length;
+  box.innerHTML = jobList(agency?.jobs ?? profile.jobs);
+  if (Object.keys(profile.tints || {}).length !== known) JobSource.save(profile).catch(() => warn('storage'));
+}
+
+const dayOf = time => localISO(time).slice(0, 10);
+function yesterday() {
+  const day = new Date();
+  day.setDate(day.getDate() - 1);
+  return dayOf(day.getTime());
+}
+function showDay(date) {
+  const [year, month, day] = date.split('-').map(Number);
+  const text = new Date(year, month - 1, day).toLocaleDateString(language, { month: 'short', day: 'numeric', weekday: 'short' });
+  const near = date === dayOf(Date.now()) ? t('today') : date === yesterday() ? t('yesterday') : '';
+  return near ? `${near} ${text}` : text;
+}
+const payText = pay => ({ card: t('payCard'), own: t('payOwn'), none: t('noReceipt') })[pay] || '';
+const dateField = () => `<label class="day"><span>${t('receiptDate')}</span><strong>${showDay(current.date)}</strong>
+  <input id="day" type="date" required max="${dayOf(Date.now())}" value="${current.date}" aria-label="${t('receiptDate')}"></label>`;
+const backButton = act => `<button class="undo" data-act="${act}">${icon('back')}${t('goBack')}</button>`;
+
+// "Parked, no receipt": the day and the job, nothing else.
+function noReceipt() {
+  if (current?.kind !== 'none') {
+    const now = Date.now();
+    current = { id: crypto.randomUUID(), kind: 'none', created: now, time: now, takenAt: localISO(now),
+      date: dayOf(now), count: 1, status: 'draft', pay: 'none', expired: true };
+  }
+  const days = [['today', dayOf(Date.now())], ['yesterday', yesterday()]];
+  view('none', `${header('noReceipt')}
+    <div class="days">${days.map(([key, date]) =>
+      `<button data-act="day" data-day="${date}" aria-pressed="${date === current.date}">${t(key)}</button>`).join('')}</div>
+    ${dateField()}
+    <h1>${t('job')}</h1><div class="jobs"></div>`);
+  showJobs();
+}
+
+// The job is chosen and stays in sight. Nothing is sent yet, so Back has no time limit.
+function payment() {
+  view('payment', `<header><h1>${t('payment')}</h1></header>
+    <p class="chosen"><small>${t('theJob')}</small><strong>${chip(current.job)}${escapeText(current.job)}</strong></p>
+    ${dateField()}
+    <div class="pays"><button data-act="pay" data-pay="card">${icon('card')}${t('payCard')}</button>
+      <button data-act="pay" data-pay="own">${icon('coin')}${t('payOwn')}<small>${t('payOwnNote')}</small></button></div>
+    ${backButton('toJobs')}`);
+}
+
+// The last look. It is already written down, so closing the app now still sends it.
+const sharesPhoto = record => agency.files && record.kind !== 'none';
+function lastLook() {
+  const share = sharesPhoto(current);
+  view('last', `<header><h1>${t('sending')}</h1></header>
+    <p class="chosen"><small>${t('theJob')}</small><strong>${chip(current.job)}${escapeText(current.job)}</strong></p>
+    <p class="chosen"><small>${t('paid')}</small><strong>${icon({ card: 'card', own: 'coin', none: 'parking' }[current.pay])}${payText(current.pay)}</strong></p>
+    <p class="chosen day"><small>${t('receiptDate')}</small><strong>${showDay(current.date)}</strong></p>
+    ${share ? '' : `<p class="count" role="timer"></p><div class="bar-time"><i></i></div>`}
+    ${backButton('unhold')}
+    <button class="primary" data-act="sendNow">${t(share ? 'saveSend' : 'sendNow')}</button>`);
+  if (share) return; // The share sheet opens only from a tap.
+  const end = Date.now() + HOLD_SECONDS * 1000;
+  const label = root.querySelector('.count');
+  (function tick() {
+    const left = Math.ceil((end - Date.now()) / 1000);
+    if (left <= 0) return holdOver();
+    label.textContent = t('sendIn', { n: left });
+    holdTimer = setTimeout(tick, 200);
+  })();
+}
+
+function holdOver() {
+  clearTimeout(holdTimer);
+  if (!current?.hold) return;
+  if (busy) holdTimer = setTimeout(holdOver, 100);
+  else run(() => tag(current.job));
+}
+
+async function hold(fields) {
+  const record = { ...current, ...fields, hold: true };
+  await writeReceipt(record);
+  current = record;
+  lastLook();
+}
+
+async function unhold() {
+  const { hold: _, ...record } = current;
+  if (record.kind === 'none') {
+    // Nothing was photographed, so an abandoned "no receipt" leaves no trace.
+    await transaction(['receipts'], 'readwrite', receipts => { receipts.delete(record.id); });
+    current = record;
+    return noReceipt();
+  }
+  await writeReceipt(record);
+  current = record;
+  payment();
+}
+
+// Held when the app was closed: the choice was made, so it goes out now.
+async function sendHeld() {
+  for (const record of records.filter(item => item.status === 'draft' && item.hold)) {
+    if (!agency && record.kind === 'none') {
+      await transaction(['receipts'], 'readwrite', receipts => { receipts.delete(record.id); });
+      records = records.filter(item => item.id !== record.id);
+    }
+    if (!agency || sharesPhoto(record)) continue;
+    const sent = await ReceiptSink.save(named(record), []);
+    records = records.map(item => item.id === sent.id ? sent : item);
+  }
+}
+
+// A correction after sending. The choices come first; a comment is always possible.
+const jobNow = item => item.fixes?.findLast(fix => fix.field === 'job')?.value ?? item.job;
+const payNow = item => item.fixes?.findLast(fix => fix.field === 'pay')?.value ?? item.pay;
+const canFix = item => modern() && item.paired && deliveries.get(keyOf({ id: item.id, index: 0 }))?.owner === agency.owner;
+const fixText = fix => fix.field === 'other' ? '' : `${fix.from || '？'} → ${fix.to}`;
+const summary = item => `<p class="chosen"><small>${showDay(item.date || dayOf(item.time))}</small>
+  <strong>${chip(jobNow(item))}${escapeText(jobNow(item))}</strong>${payText(payNow(item))}</p>`;
+
+function wrong() {
+  const { item } = fixing;
+  view('wrong', `${header('wrongTitle', 'history')}${summary(item)}
+    <div class="jobs"><button data-act="fixJob">${t('wrongJob')}${icon('right')}</button>
+      ${item.kind === 'none' ? '' : `<button data-act="fixPay">${t('wrongPay')}${icon('right')}</button>`}
+      <button data-act="fixOther">${t('wrongOther')}${icon('right')}</button></div>`);
+}
+function fixJob() {
+  const { item } = fixing;
+  view('wrong', `${header('rightJob', 'fixBack')}${summary(item)}
+    <div class="jobs grid">${jobList(agency.jobs.filter(job => job !== jobNow(item)))}</div>`);
+}
+function fixPay() {
+  const { item } = fixing;
+  view('wrong', `${header('rightPay', 'fixBack')}${summary(item)}
+    <div class="pays">${['card', 'own'].filter(pay => pay !== payNow(item)).map(pay =>
+      `<button data-act="pay" data-pay="${pay}">${icon(pay === 'card' ? 'card' : 'coin')}${payText(pay)}${pay === 'own' ? `<small>${t('payOwnNote')}</small>` : ''}</button>`).join('')}</div>`);
+}
+function fixLast(fix) {
+  fixing.fix = fix;
+  const other = fix.field === 'other';
+  view('wrong', `${header('wrong', 'fixBack')}${summary(fixing.item)}
+    ${other ? '' : `<p class="change">${escapeText(fixText(fix))}</p>`}
+    <label>${t('comment')}${other ? '' : `<small>${t('optional')}</small>`}<textarea id="comment" rows="3" maxlength="500"></textarea></label>
+    <button class="primary" data-act="fixSend">${t('send')}</button>`);
 }
 
 function single(downloaded = false) {
@@ -964,16 +1214,20 @@ function historyList() {
   const entries = records.filter(r => r.status !== 'draft').sort((a, b) => b.created - a.created);
   const now = Date.now();
   picked = null;
+  fixing = null;
   view('history', `${header('history')}
     ${entries.some(item => !item.expired) ? `<button class="link select" data-act="select">${t('select')}</button>` : ''}
     ${entries.some(item => item.status !== 'skipped') || !agency ? `<p>${t('reminder')}</p>` : ''}
     ${entries.length ? '' : `<p class="muted">${t('empty')}</p>`}
     ${entries.map(item => `<article data-id="${item.id}">
-      <img alt="">
-      <div>${item.paired ? '<strong class="delivery-state"></strong> ' : ''}<strong class="${item.status}">${t(item.status)}</strong>
+      ${item.thumb ? '<img alt="">' : `<span class="noimg">${icon('parking')}</span>`}
+      <div>${item.paired ? '<strong class="delivery-state"></strong> ' : ''}<strong class="${item.status}">${t(item.kind === 'none' ? 'noReceipt' : item.status)}</strong>
         <small>${new Date(item.time).toLocaleString(language, {dateStyle:'short', timeStyle:'short'})}</small>
-        <p class="filename">${escapeText(filename(item, 0))}</p>
+        <p class="filename">${escapeText(item.kind === 'none' ? item.job : filename(item, 0))}</p>
+        ${item.date ? `<p class="facts">${showDay(item.date)}${item.kind === 'none' ? '' : ` · ${payText(item.pay)}`}</p>` : ''}
+        ${(item.fixes || []).map(fix => `<p class="facts fixed">${escapeText([fixText(fix), fix.comment].filter(Boolean).join(' · '))}</p>`).join('')}
         ${leaving(item, now)}
+        ${canFix(item) ? `<button data-act="wrong">${t('wrong')}</button>` : ''}
         ${item.expired ? '' : `<button disabled data-act="retry">${t(item.status === 'shared' ? 'again' : 'save')}</button>`}
         ${isAndroid && item.status === 'pending' ? `<button disabled data-act="localCopy">${t('download')}</button>` : ''}
       </div>
@@ -986,7 +1240,7 @@ function historyList() {
   observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const row = entry.target;
-      const buttons = row.querySelectorAll('div button');
+      const buttons = row.querySelectorAll('div button:not([data-act=wrong])');
       if (!buttons.length) continue;
       const item = records.find(r => r.id === row.dataset.id);
       if (!entry.isIntersecting) {
@@ -1002,6 +1256,7 @@ function historyList() {
     }
   }, { rootMargin: '200px' });
   root.querySelectorAll('article').forEach((row, i) => {
+    if (!entries[i].thumb) return;
     row.querySelector('img').src = urlFor(entries[i].thumb);
     observer.observe(row);
   });
@@ -1102,7 +1357,7 @@ let messageTimer;
 function warn(key) {
   clearTimeout(messageTimer);
   notice.textContent = t(key);
-  if (['paired', 'copied', 'sending', 'allSent', 'batchDone', 'batchLimit'].includes(key)) {
+  if (['paired', 'copied', 'sending', 'fixSent', 'allSent', 'batchDone', 'batchLimit'].includes(key)) {
     messageTimer = setTimeout(() => { notice.textContent = ''; }, 3000);
   }
 }
@@ -1175,15 +1430,24 @@ async function finish(record) {
   else home();
 }
 
+// The file name carries the receipt's day, which can be earlier than the photo's.
+function named({ hold: _, ...record }) {
+  let time = record.time;
+  if (record.date) {
+    const [year, month, day] = record.date.split('-').map(Number);
+    time = new Date(time).setFullYear(year, month - 1, day);
+  }
+  return { ...record, base: receiptName(agency || profile, record.job, time, records), next: 0 };
+}
+
 async function tag(job) {
   if (agency && current.count > 20) return warn('limit');
-  const record = {
-    ...current, job, base: receiptName(agency || profile, job, current.time, records), next: 0
-  };
+  const record = named({ ...current, job });
   const result = await ReceiptSink.save(record, photos);
   await finish(result);
   if (result.status === 'skipped') warn('sending');
   profile.last = job;
+  profile.recent = [job, ...(profile.recent || []).filter(name => name !== job)].slice(0, 12);
   await JobSource.save(profile);
 }
 
@@ -1245,7 +1509,41 @@ async function act(button) {
         else home();
       }
       break;
-    case 'job': return tag(button.textContent);
+    case 'job': {
+      const job = button.dataset.job;
+      if (fixing) return fixLast({ field: 'job', value: job, from: jobNow(fixing.item), to: job });
+      if (!modern()) return tag(job);
+      if (current.count > 20) return warn('limit');
+      if (current.kind === 'none') return hold({ job });
+      current = { ...current, job, date: current.date || dayOf(current.time) };
+      return payment();
+    }
+    case 'pay': {
+      const { pay } = button.dataset;
+      if (fixing) return fixLast({ field: 'pay', value: pay, from: payText(payNow(fixing.item)), to: payText(pay) });
+      return hold({ pay });
+    }
+    case 'toJobs': return review();
+    case 'unhold': return unhold();
+    case 'sendNow': return tag(current.job);
+    case 'none': return noReceipt();
+    case 'day':
+      current.date = button.dataset.day;
+      return noReceipt();
+    case 'wrong':
+      fixing = { item };
+      return wrong();
+    case 'fixBack': return wrong();
+    case 'fixJob': return fixJob();
+    case 'fixPay': return fixPay();
+    case 'fixOther': return fixLast({ field: 'other', value: '' });
+    case 'fixSend': {
+      const comment = root.querySelector('#comment').value.trim();
+      if (fixing.fix.field === 'other' && !comment) return warn('commentNeeded');
+      await sendFix(fixing.item, { ...fixing.fix, comment });
+      historyList();
+      return warn('fixSent');
+    }
     case 'discard':
       if (confirm(t('discard'))) {
         await clearPages(current, true);
@@ -1301,6 +1599,11 @@ async function act(button) {
 }
 
 root.addEventListener('change', event => {
+  if (event.target.id === 'day') {
+    // A cleared or future day keeps the old one.
+    if (event.target.value && event.target.value <= dayOf(Date.now())) current.date = event.target.value;
+    return current.kind === 'none' ? noReceipt() : payment();
+  }
   const id = event.target.dataset.pick;
   if (id && picked) {
     if (event.target.checked) return pickMany([records.find(item => item.id === id)]);
@@ -1373,6 +1676,7 @@ async function start() {
   for (const page of await read('outbox')) deliveries.set(keyOf(page), page);
   await expireShared();
   records = await read('receipts');
+  await sendHeld();
   await resume();
   if (incoming) openPairLink(incoming);
   reconnect();
@@ -1388,7 +1692,7 @@ async function resume() {
   current = records.find(item => item.status === 'draft') || records.find(item => item.resume);
   if (current) {
     photos = await loadPages(current);
-    if (current.status === 'draft') return review();
+    if (current.status === 'draft') return current.hold && agency ? lastLook() : review();
     return single();
   }
   if (!profile.helpSeen && (!agency || agency.files)) return help(true);
@@ -1411,7 +1715,10 @@ window.addEventListener('hashchange', () => {
 window.addEventListener('online', () => { updateDelivery(); reconnect(); });
 window.addEventListener('offline', updateDelivery);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') return;
+  if (document.visibilityState !== 'visible') {
+    if (current?.hold && agency && !sharesPhoto(current)) holdOver();
+    return;
+  }
   // An installed app can stay open for days. Refresh the warning on return.
   if (!busy && root.classList.contains('home')) home();
   reconnect();
