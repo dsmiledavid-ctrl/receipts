@@ -2,7 +2,7 @@
 
 const LONG_EDGE = 2000;
 const JPEG_QUALITY = 0.8;
-const BUILD = 5;
+const BUILD = 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const KEEP_MS = 30 * DAY_MS;
 // Sent photos that were never saved to the phone get a warning before removal,
@@ -14,7 +14,6 @@ const BATCH_PHOTOS = 20;
 // The Sheet program that understands payment type, "no receipt" and corrections.
 // With an older one the app works as in version 4, so either side can be updated first.
 const PROGRAM = 4;
-const HOLD_SECONDS = 5;
 const RECENT_JOBS = 4;
 
 // All interface copy, including the installed name in manifest.json.
@@ -131,8 +130,9 @@ const copy = {
   recent: ['最近の仕事', 'Recent jobs'],
   otherJobs: ['ほかの仕事', 'Other jobs'],
   goBack: ['もどる', 'Back'],
-  sendIn: ['{n}秒後に送信します', 'Sending in {n} s'],
-  sendNow: ['今すぐ送信', 'Send now'],
+  sendingNow: ['送信中…', 'Sending…'],
+  mayClose: ['送信しました。アプリを閉じても大丈夫です。', 'Sent. You can close the app.'],
+  nextOne: ['次の領収書を撮る', 'Next receipt'],
   saveSend: ['保存して送信', 'Save and send'],
   wrong: ['まちがいを知らせる', 'Something’s wrong'],
   wrongTitle: ['どこがちがいますか？', 'What is wrong?'],
@@ -609,7 +609,7 @@ function sendQueued(manual = false) {
   sending = true;
   const had = [...deliveries.values()].some(page => !page.sentAt);
   drain(manual).then(() => {
-    if (had && ![...deliveries.values()].some(page => !page.sentAt)) warn('allSent');
+    if (had && !root.classList.contains('done') && ![...deliveries.values()].some(page => !page.sentAt)) warn('allSent');
   }).catch(() => {
     sending = false;
     warn('storage');
@@ -747,7 +747,7 @@ const offline = document.querySelector('#offline');
 let profile, records = [], current, photos = [], replacing = false;
 let unwrittenPage;
 let busy = false, helpAfterSetup = false;
-let holdTimer, fixing;
+let fixing;
 let offlineMessage = '';
 const urls = [];
 const readyPages = new Map();
@@ -757,6 +757,7 @@ const paths = {
   settings: '<path d="M9 4l1-2h4l1 2 2 1 2-.3 2 3.5-1.3 1.7v4.2l1.3 1.7-2 3.5-2-.3-2 1-1 2h-4l-1-2-2-1-2 .3-2-3.5 1.3-1.7V9.9L3 8.2l2-3.5L7 5z"/><circle cx="12" cy="12" r="3.5"/>',
   card: '<rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M2 10h20M6 15h4"/>',
   coin: '<circle cx="12" cy="12" r="9.5"/><path d="M8 7l4 5 4-5M12 12v6M8.5 13h7M8.5 15.5h7"/>',
+  check: '<path d="M4 12.5l5.5 5.5L20 6.5"/>',
   parking: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9.5 17V7h3.5a3 3 0 0 1 0 6H9.5"/>',
   camera: '<path d="M3.5 6.5h3l2-3h7l2 3h3A1.5 1.5 0 0 1 22 8v11a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 19V8a1.5 1.5 0 0 1 1.5-1.5z"/><circle cx="12" cy="13" r="4.3"/><path d="M18.5 9.5h.1"/>',
   gallery: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="M3 17l5-5 4 4 5-6 4 5"/>',
@@ -785,7 +786,6 @@ function urlFor(blob) {
 
 function view(name, html) {
   observer?.disconnect();
-  clearTimeout(holdTimer);
   readyPages.clear();
   urls.splice(0).forEach(url => URL.revokeObjectURL(url));
   notice.textContent = '';
@@ -948,6 +948,12 @@ function updateDelivery() {
     panel.querySelector('p').hidden = !mine;
     panel.querySelector('small').hidden = !waiting.some(page => page.owner !== agency?.owner);
   }
+  const state = root.querySelector('.state');
+  if (state) {
+    const open = waiting(records.find(record => record.id === finished));
+    state.classList.toggle('sent', !open);
+    state.innerHTML = `${open ? '' : icon('check')}<span>${t(!open ? 'mayClose' : navigator.onLine ? 'sendingNow' : 'noSignal')}</span>`;
+  }
   for (const row of root.querySelectorAll('article[data-id]')) {
     const status = row.querySelector('.delivery-state');
     if (!status) continue;
@@ -1099,33 +1105,42 @@ function payment() {
     ${backButton('toJobs')}`);
 }
 
-// The last look. It is already written down, so closing the app now still sends it.
 const sharesPhoto = record => agency.files && record.kind !== 'none';
+const payIcon = pay => icon({ card: 'card', own: 'coin', none: 'parking' }[pay]);
+const facts = (job, pay, date) => `<p class="chosen"><small>${t('theJob')}</small><strong>${chip(job)}${escapeText(job)}</strong></p>
+    <p class="chosen"><small>${t('paid')}</small><strong>${payIcon(pay)}${payText(pay)}</strong></p>
+    <p class="chosen day"><small>${t('receiptDate')}</small><strong>${showDay(date)}</strong></p>`;
+
+// Only with saving to Files switched on: the share sheet opens from a tap and nothing else.
 function lastLook() {
-  const share = sharesPhoto(current);
-  view('last', `<header><h1>${t('sending')}</h1></header>
-    <p class="chosen"><small>${t('theJob')}</small><strong>${chip(current.job)}${escapeText(current.job)}</strong></p>
-    <p class="chosen"><small>${t('paid')}</small><strong>${icon({ card: 'card', own: 'coin', none: 'parking' }[current.pay])}${payText(current.pay)}</strong></p>
-    <p class="chosen day"><small>${t('receiptDate')}</small><strong>${showDay(current.date)}</strong></p>
-    ${share ? '' : `<p class="count" role="timer"></p><div class="bar-time"><i></i></div>`}
+  view('last', `<header><h1>${t('sending')}</h1></header>${facts(current.job, current.pay, current.date)}
     ${backButton('unhold')}
-    <button class="primary" data-act="sendNow">${t(share ? 'saveSend' : 'sendNow')}</button>`);
-  if (share) return; // The share sheet opens only from a tap.
-  const end = Date.now() + HOLD_SECONDS * 1000;
-  const label = root.querySelector('.count');
-  (function tick() {
-    const left = Math.ceil((end - Date.now()) / 1000);
-    if (left <= 0) return holdOver();
-    label.textContent = t('sendIn', { n: left });
-    holdTimer = setTimeout(tick, 200);
-  })();
+    <button class="primary" data-act="sendNow">${t('saveSend')}</button>`);
 }
 
-function holdOver() {
-  clearTimeout(holdTimer);
-  if (!current?.hold) return;
-  if (busy) holdTimer = setTimeout(holdOver, 100);
-  else run(() => tag(current.job));
+// The end of the road: nothing left to tap. It says when the app may be closed.
+let finished;
+function doneScreen(id) {
+  finished = id;
+  current = null;
+  photos = [];
+  fixing = null;
+  const item = records.find(record => record.id === id);
+  view('done', `${header('done')}${facts(jobNow(item), payNow(item), item.date)}
+    <p class="state" role="status"></p>
+    ${canFix(item) ? backButton('undo') : ''}
+    <button class="primary" data-act="camera">${icon('camera')}${t('nextOne')}</button>`);
+  updateDelivery();
+}
+
+// The last choice sends at once. A change of mind goes after it as a correction.
+async function complete(fields) {
+  current = { ...current, ...fields };
+  if (sharesPhoto(current)) return hold({});
+  const result = await ReceiptSink.save(named(current), []);
+  records = [result, ...records.filter(item => item.id !== result.id)];
+  doneScreen(result.id);
+  await remember(result.job);
 }
 
 async function hold(fields) {
@@ -1171,7 +1186,7 @@ const summary = item => `<p class="chosen"><small>${showDay(item.date || dayOf(i
 
 function wrong() {
   const { item } = fixing;
-  view('wrong', `${header('wrongTitle', 'history')}${summary(item)}
+  view('wrong', `${header('wrongTitle', fixing.quick ? 'finished' : 'history')}${summary(item)}
     <div class="jobs"><button data-act="fixJob">${t('wrongJob')}${icon('right')}</button>
       ${item.kind === 'none' ? '' : `<button data-act="fixPay">${t('wrongPay')}${icon('right')}</button>`}
       <button data-act="fixOther">${t('wrongOther')}${icon('right')}</button></div>`);
@@ -1186,6 +1201,13 @@ function fixPay() {
   view('wrong', `${header('rightPay', 'fixBack')}${summary(item)}
     <div class="pays">${['card', 'own'].filter(pay => pay !== payNow(item)).map(pay =>
       `<button data-act="pay" data-pay="${pay}">${icon(pay === 'card' ? 'card' : 'coin')}${payText(pay)}${pay === 'own' ? `<small>${t('payOwnNote')}</small>` : ''}</button>`).join('')}</div>`);
+}
+// Straight after sending, the right job or payment is one tap. Later there is room for a comment.
+async function correct(fix) {
+  if (!fixing.quick) return fixLast(fix);
+  await sendFix(fixing.item, { ...fix, comment: '' });
+  if (fix.field === 'job') await remember(fix.value);
+  doneScreen(fixing.item.id);
 }
 function fixLast(fix) {
   fixing.fix = fix;
@@ -1440,15 +1462,19 @@ function named({ hold: _, ...record }) {
   return { ...record, base: receiptName(agency || profile, record.job, time, records), next: 0 };
 }
 
+async function remember(job) {
+  profile.last = job;
+  profile.recent = [job, ...(profile.recent || []).filter(name => name !== job)].slice(0, 12);
+  await JobSource.save(profile);
+}
+
 async function tag(job) {
   if (agency && current.count > 20) return warn('limit');
   const record = named({ ...current, job });
   const result = await ReceiptSink.save(record, photos);
   await finish(result);
   if (result.status === 'skipped') warn('sending');
-  profile.last = job;
-  profile.recent = [job, ...(profile.recent || []).filter(name => name !== job)].slice(0, 12);
-  await JobSource.save(profile);
+  await remember(job);
 }
 
 async function act(button) {
@@ -1511,17 +1537,17 @@ async function act(button) {
       break;
     case 'job': {
       const job = button.dataset.job;
-      if (fixing) return fixLast({ field: 'job', value: job, from: jobNow(fixing.item), to: job });
+      if (fixing) return correct({ field: 'job', value: job, from: jobNow(fixing.item), to: job });
       if (!modern()) return tag(job);
       if (current.count > 20) return warn('limit');
-      if (current.kind === 'none') return hold({ job });
+      if (current.kind === 'none') return complete({ job });
       current = { ...current, job, date: current.date || dayOf(current.time) };
       return payment();
     }
     case 'pay': {
       const { pay } = button.dataset;
-      if (fixing) return fixLast({ field: 'pay', value: pay, from: payText(payNow(fixing.item)), to: payText(pay) });
-      return hold({ pay });
+      if (fixing) return correct({ field: 'pay', value: pay, from: payText(payNow(fixing.item)), to: payText(pay) });
+      return complete({ pay });
     }
     case 'toJobs': return review();
     case 'unhold': return unhold();
@@ -1530,6 +1556,10 @@ async function act(button) {
     case 'day':
       current.date = button.dataset.day;
       return noReceipt();
+    case 'undo':
+      fixing = { item: records.find(record => record.id === finished), quick: true };
+      return wrong();
+    case 'finished': return doneScreen(finished);
     case 'wrong':
       fixing = { item };
       return wrong();
@@ -1541,6 +1571,7 @@ async function act(button) {
       const comment = root.querySelector('#comment').value.trim();
       if (fixing.fix.field === 'other' && !comment) return warn('commentNeeded');
       await sendFix(fixing.item, { ...fixing.fix, comment });
+      if (fixing.quick) return doneScreen(fixing.item.id);
       historyList();
       return warn('fixSent');
     }
@@ -1715,12 +1746,10 @@ window.addEventListener('hashchange', () => {
 window.addEventListener('online', () => { updateDelivery(); reconnect(); });
 window.addEventListener('offline', updateDelivery);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') {
-    if (current?.hold && agency && !sharesPhoto(current)) holdOver();
-    return;
-  }
+  if (document.visibilityState !== 'visible') return;
   // An installed app can stay open for days. Refresh the warning on return.
-  if (!busy && root.classList.contains('home')) home();
+  // A finished receipt is over: coming back starts at the camera button.
+  if (!busy && ['home', 'done'].some(name => root.classList.contains(name))) home();
   reconnect();
 });
 prepareOffline();

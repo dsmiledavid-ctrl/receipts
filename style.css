@@ -282,10 +282,6 @@ label.day:focus-within { outline: 3px solid var(--purple); outline-offset: 2px; 
 .pays { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 12px; }
 .pays button { flex-direction: column; gap: 2px; min-height: 104px; font-size: 1.2rem; background: white; border: 2px solid var(--purple); }
 .undo { width: 100%; min-height: 60px; margin: 24px 0 14px; font-size: 1.12rem; background: white; border: 2px solid var(--ink); }
-.count { margin-top: 24px; text-align: center; font-weight: 650; font-variant-numeric: tabular-nums; }
-.bar-time { height: 6px; margin-top: 8px; background: var(--edge); border-radius: 3px; overflow: hidden; }
-.bar-time i { display: block; height: 100%; background: var(--purple); transform-origin: left; animation: drain 5s linear forwards; }
-@keyframes drain { to { transform: scaleX(0); } }
 .home .row + .row { border-top: 0; }
 .wrong .jobs, .wrong label:not(.day) { margin-top: 20px; display: grid; }
 .wrong textarea { width: 100%; padding: 14px; margin-top: 8px; background: white; border: 1px solid #babbb5; font-weight: 400; }
@@ -323,17 +319,20 @@ article, footer { border-top-color: var(--line); }
 label.day { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 0 14px; }
 .pays button { border-radius: 16px; border: 2px solid #c9b2de; box-shadow: 0 3px 10px #7c43ad24; }
 .undo { border-radius: 14px; border: 2px solid var(--purple); color: var(--purple); }
-.bar-time i { background: var(--accent); }
 .jobs button { line-break: strict; word-break: auto-phrase; }
 .payment > header, .last > header { justify-content: center; }
 .payment header h1, .last header h1 { color: #fff; margin: 0; font-size: 1.28rem; }
 .pays { margin-top: 20px; }
 .pays button { min-height: 132px; }
 .pays svg { width: 38px; height: 38px; margin-bottom: 6px; color: var(--accent); stroke-width: 1.6; }
-.last .chosen strong svg { width: 30px; height: 30px; margin-right: 10px; vertical-align: -5px; color: var(--accent); }
+.last .chosen strong svg, .done .chosen strong svg { width: 30px; height: 30px; margin-right: 10px; vertical-align: -5px; color: var(--accent); }
 .none header h1 { color: #fff; margin: 0; font-size: 1.28rem; }
 .days { margin-bottom: 12px; }
 .days button { border-radius: 14px; border-color: var(--line); }
 .jobs button { border-radius: 14px; }
 .jobs.grid button { font-size: .94rem; gap: 8px; padding-inline: 9px; }
 article div button, .link.select { border-radius: 12px; }
+.state { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 64px; margin-top: 16px; padding: 12px 14px; border-radius: 14px; background: #fff; border: 1px solid var(--line); font-weight: 650; line-height: 1.5; }
+.state.sent { background: #e7f4ec; border-color: #a9d3b8; color: #1d5b36; }
+.state svg { width: 28px; height: 28px; stroke-width: 3; }
+.done .undo { margin-top: 16px; }
