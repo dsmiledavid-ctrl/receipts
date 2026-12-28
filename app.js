@@ -2,7 +2,7 @@
 
 const LONG_EDGE = 2000;
 const JPEG_QUALITY = 0.8;
-const BUILD = 6;
+const BUILD = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const KEEP_MS = 30 * DAY_MS;
 // Sent photos that were never saved to the phone get a warning before removal,
@@ -14,6 +14,9 @@ const BATCH_PHOTOS = 20;
 // The Sheet program that understands payment type, "no receipt" and corrections.
 // With an older one the app works as in version 4, so either side can be updated first.
 const PROGRAM = 4;
+// The one that can take a voice recording. Below it the choice is not offered.
+const VOICE = 5;
+const VOICE_SECONDS = 60;
 const RECENT_JOBS = 4;
 
 // All interface copy, including the installed name in manifest.json.
@@ -133,6 +136,26 @@ const copy = {
   sendingNow: ['送信中…', 'Sending…'],
   mayClose: ['送信しました。アプリを閉じても大丈夫です。', 'Sent. You can close the app.'],
   nextOne: ['次の領収書を撮る', 'Next receipt'],
+  aim: ['領収書全体が入るように撮ってください', 'Get the whole receipt in the picture'],
+  shutter: ['撮影', 'Take the photo'],
+  lensOpening: ['カメラを準備中…', 'Opening the camera…'],
+  noLens: ['アプリのカメラを使えません。スマホのカメラで撮ってください。', 'The camera in the app is not available. Use the phone’s own camera.'],
+  phoneCamera: ['スマホのカメラを使う', 'Use the phone’s camera'],
+  lensSetting: ['アプリのカメラで撮る', 'Use the camera in the app'],
+  mode: ['仕事と支払いの入れ方', 'How to enter job and payment'],
+  modeTap: ['タップ', 'Tap'],
+  modeVoice: ['声', 'Voice'],
+  speak: ['仕事と支払い方法を話してください', 'Say the job and the payment'],
+  speakExample: ['例：「{job}、会社カード」', 'For example: “{job}, company card”'],
+  micOpening: ['マイクを準備中…', 'Opening the microphone…'],
+  listening: ['録音中', 'Recording'],
+  voiceDone: ['話しおわった', 'Finished'],
+  tapInstead: ['タップで入力する', 'Tap instead'],
+  voiceInstead: ['声で入力する', 'Speak instead'],
+  notHeard: ['声が聞こえませんでした。もう一度話してください。', 'I could not hear you. Please say it again.'],
+  notHeardTap: ['声が聞こえませんでした。タップで選んでください。', 'I could not hear you. Please choose by tapping.'],
+  noMic: ['マイクを使えません。タップで選んでください。', 'The microphone is not available. Please choose by tapping.'],
+  byVoice: ['録音（{n}秒）', 'Recording ({n} s)'],
   saveSend: ['保存して送信', 'Save and send'],
   wrong: ['まちがいを知らせる', 'Something’s wrong'],
   wrongTitle: ['どこがちがいますか？', 'What is wrong?'],
@@ -344,6 +367,8 @@ function loadPages(record) {
 // Separate outbox rows keep the native share callback from overwriting an
 // acknowledgement. JPEGs are already durable, so queue only references to them.
 const deliveries = new Map();
+// The voice recording sits beside the photos under a number no photo (up to 20) and no correction can have.
+const VOICE_AT = 900;
 const keyOf = page => page.id + ':' + page.index;
 function uploadState(record) {
   if (!record.paired) return null;
@@ -352,6 +377,11 @@ function uploadState(record) {
     const page = deliveries.get(keyOf({ id: record.id, index }));
     if (!page?.sentAt) return 'unsent';
     sentAt = Math.max(sentAt, page.sentAt);
+  }
+  if (record.voice) {
+    const recording = deliveries.get(keyOf({ id: record.id, index: VOICE_AT }));
+    if (!recording?.sentAt) return 'unsent';
+    sentAt = Math.max(sentAt, recording.sentAt);
   }
   return sentAt;
 }
@@ -369,14 +399,17 @@ async function clearPages(record, removeRecord) {
   const range = IDBKeyRange.bound([record.id, 0], [record.id, record.count - 1]);
   await transaction(['receipts', 'pages', 'outbox'], 'readwrite', (receipts, pages, outbox) => {
     pages.delete(range);
+    pages.delete([record.id, VOICE_AT]);
     if (removeRecord) {
       receipts.delete(record.id);
       outbox.delete(range);
+      outbox.delete([record.id, VOICE_AT]);
       for (const entry of notes) outbox.delete([entry.id, entry.index]);
     } else receipts.put({ ...record, expired: true }, record.id);
   });
   if (removeRecord) {
     for (const entry of notes) deliveries.delete(keyOf(entry));
+    deliveries.delete(keyOf({ id: record.id, index: VOICE_AT }));
     for (let index = 0; index < record.count; index++) deliveries.delete(keyOf({ id: record.id, index }));
   }
 }
@@ -526,7 +559,7 @@ function localISO(time) {
   return wall + (offset < 0 ? '-' : '+') + pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
 }
 
-function base64JPEG(blob) {
+function base64(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
@@ -537,6 +570,7 @@ function base64JPEG(blob) {
 
 async function enqueue(record, owner) {
   const entries = Array.from({ length: record.count }, (_, index) => ({ id: record.id, index, owner }));
+  if (record.voice) entries.push({ id: record.id, index: VOICE_AT, owner, voice: true });
   await transaction(['outbox', 'receipts'], 'readwrite', (outbox, receipts) => {
     for (const entry of entries) outbox.add(entry, [entry.id, entry.index]);
     receipts.put(record, record.id);
@@ -549,11 +583,15 @@ async function enqueue(record, owner) {
 // What the Sheet is told. A photo carries its data; "no receipt" and corrections are only text.
 async function message(page, receipt) {
   if (page.fix) return { action: 'fix', ...page.fix };
+  if (page.voice) {
+    const sound = await read('pages', [page.id, VOICE_AT]);
+    return { action: 'voice', type: sound.type, seconds: receipt.voice.seconds, data: await base64(sound) };
+  }
   const facts = { job: receipt.job, takenAt: receipt.takenAt, date: receipt.date, pay: receipt.pay };
   if (receipt.kind === 'none') return { action: 'none', ...facts };
   return {
-    action: 'upload', page: page.index + 1, pages: receipt.count, ...facts,
-    fileName: filename(receipt, page.index), data: await base64JPEG(await read('pages', [page.id, page.index]))
+    action: 'upload', ...(receipt.voice && { voice: true }), page: page.index + 1, pages: receipt.count, ...facts,
+    fileName: filename(receipt, page.index), data: await base64(await read('pages', [page.id, page.index]))
   };
 }
 
@@ -623,8 +661,9 @@ async function drain(manual) {
   const forced = new Set(manual ? deliveries.keys() : []);
   while (agency && !agency.invalid && navigator.onLine) {
     const unsent = [...deliveries.values()].filter(p => !p.sentAt && p.owner === agency.owner);
-    // A correction goes only after its receipt, or the Sheet has no row to put it on.
-    const waiting = unsent.filter(p => !p.fix || !unsent.some(q => q.id === p.id && !q.fix));
+    // A correction or recording goes only after its receipt, or the Sheet has no row to put it on.
+    const extra = p => p.fix || p.voice;
+    const waiting = unsent.filter(p => !extra(p) || !unsent.some(q => q.id === p.id && !extra(q)));
     if (!waiting.length) break;
     const ready = waiting.find(p => forced.has(keyOf(p)) || !p.retryAt || p.retryAt <= Date.now());
     if (!ready) {
@@ -757,6 +796,7 @@ const paths = {
   settings: '<path d="M9 4l1-2h4l1 2 2 1 2-.3 2 3.5-1.3 1.7v4.2l1.3 1.7-2 3.5-2-.3-2 1-1 2h-4l-1-2-2-1-2 .3-2-3.5 1.3-1.7V9.9L3 8.2l2-3.5L7 5z"/><circle cx="12" cy="12" r="3.5"/>',
   card: '<rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M2 10h20M6 15h4"/>',
   coin: '<circle cx="12" cy="12" r="9.5"/><path d="M8 7l4 5 4-5M12 12v6M8.5 13h7M8.5 15.5h7"/>',
+  mic: '<rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5 11.5a7 7 0 0014 0M12 18.5V22"/>',
   check: '<path d="M4 12.5l5.5 5.5L20 6.5"/>',
   parking: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9.5 17V7h3.5a3 3 0 0 1 0 6H9.5"/>',
   camera: '<path d="M3.5 6.5h3l2-3h7l2 3h3A1.5 1.5 0 0 1 22 8v11a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 19V8a1.5 1.5 0 0 1 1.5-1.5z"/><circle cx="12" cy="13" r="4.3"/><path d="M18.5 9.5h.1"/>',
@@ -785,6 +825,7 @@ function urlFor(blob) {
 }
 
 function view(name, html) {
+  if (!['lens', 'voice'].includes(name)) stopMedia();
   observer?.disconnect();
   readyPages.clear();
   urls.splice(0).forEach(url => URL.revokeObjectURL(url));
@@ -893,6 +934,9 @@ function settings(values = profile) {
   view('settings', `${heading}
     ${agency ? `<p>${escapeText(agency.name)}</p>
       <label class="toggle">${t('files')}<input id="files" type="checkbox" ${agency.files ? 'checked' : ''}></label>
+      ${canVoice() ? `<div class="mode"><p>${t('mode')}</p><div class="days">${[['tap', 'modeTap'], ['voice', 'modeVoice']].map(([mode, key]) =>
+        `<button data-act="mode" data-mode="${mode}" aria-pressed="${(mode === 'voice') === speaks()}">${t(key)}</button>`).join('')}</div></div>` : ''}
+      ${canLens() ? `<label class="toggle">${t('lensSetting')}<input id="lens" type="checkbox" ${profile.lens === false ? '' : 'checked'}></label>` : ''}
       <button class="link danger" data-act="unpair">${t('unpair')}</button>` : `<form>
       <label>${t('name')}<input name="name" required maxlength="36" placeholder="PerformerA" autocomplete="off"></label>
       <label>${t('jobs')}<small>${t('lines')}</small>
@@ -1019,6 +1063,7 @@ function review() {
     <div class="crop"><img alt="${t('check')}"></div>
     <div class="caption"><span>${t('check')}</span><strong>${t('page', {n: current.count})}</strong></div>
     ${agency && current.count >= 20 ? `<p>${t('limit')}</p>` : ''}
+    ${speaks() ? `<button class="link" data-act="speak">${icon('mic')}${t('voiceInstead')}</button>` : ''}
     <h1>${t('job')}</h1>
     <div class="jobs"></div>
     <button class="link danger" data-act="discard">${icon('remove')}${t('remove')}</button>`);
@@ -1107,13 +1152,15 @@ function payment() {
 
 const sharesPhoto = record => agency.files && record.kind !== 'none';
 const payIcon = pay => icon({ card: 'card', own: 'coin', none: 'parking' }[pay]);
-const facts = (job, pay, date) => `<p class="chosen"><small>${t('theJob')}</small><strong>${chip(job)}${escapeText(job)}</strong></p>
-    <p class="chosen"><small>${t('paid')}</small><strong>${payIcon(pay)}${payText(pay)}</strong></p>
+// After speaking, what is still unknown shows as the recording it is in.
+const spoken = voice => icon('mic') + t('byVoice', { n: voice?.seconds ?? 0 });
+const facts = (job, pay, date, voice) => `<p class="chosen"><small>${t('theJob')}${job || pay ? '' : '・' + t('paid')}</small><strong>${job ? chip(job) + escapeText(job) : spoken(voice)}</strong></p>
+    ${job || pay ? `<p class="chosen"><small>${t('paid')}</small><strong>${pay ? payIcon(pay) + payText(pay) : spoken(voice)}</strong></p>` : ''}
     <p class="chosen day"><small>${t('receiptDate')}</small><strong>${showDay(date)}</strong></p>`;
 
 // Only with saving to Files switched on: the share sheet opens from a tap and nothing else.
 function lastLook() {
-  view('last', `<header><h1>${t('sending')}</h1></header>${facts(current.job, current.pay, current.date)}
+  view('last', `<header><h1>${t('sending')}</h1></header>${facts(current.job, current.pay, current.date, current.voice)}
     ${backButton('unhold')}
     <button class="primary" data-act="sendNow">${t('saveSend')}</button>`);
 }
@@ -1126,7 +1173,7 @@ function doneScreen(id) {
   photos = [];
   fixing = null;
   const item = records.find(record => record.id === id);
-  view('done', `${header('done')}${facts(jobNow(item), payNow(item), item.date)}
+  view('done', `${header('done')}${facts(jobNow(item), payNow(item), item.date, item.voice)}
     <p class="state" role="status"></p>
     ${canFix(item) ? backButton('undo') : ''}
     <button class="primary" data-act="camera">${icon('camera')}${t('nextOne')}</button>`);
@@ -1182,7 +1229,7 @@ const payNow = item => item.fixes?.findLast(fix => fix.field === 'pay')?.value ?
 const canFix = item => modern() && item.paired && deliveries.get(keyOf({ id: item.id, index: 0 }))?.owner === agency.owner;
 const fixText = fix => fix.field === 'other' ? '' : `${fix.from || '？'} → ${fix.to}`;
 const summary = item => `<p class="chosen"><small>${showDay(item.date || dayOf(item.time))}</small>
-  <strong>${chip(jobNow(item))}${escapeText(jobNow(item))}</strong>${payText(payNow(item))}</p>`;
+  <strong>${jobNow(item) ? chip(jobNow(item)) + escapeText(jobNow(item)) : spoken(item.voice)}</strong>${payText(payNow(item))}</p>`;
 
 function wrong() {
   const { item } = fixing;
@@ -1246,7 +1293,7 @@ function historyList() {
       <div>${item.paired ? '<strong class="delivery-state"></strong> ' : ''}<strong class="${item.status}">${t(item.kind === 'none' ? 'noReceipt' : item.status)}</strong>
         <small>${new Date(item.time).toLocaleString(language, {dateStyle:'short', timeStyle:'short'})}</small>
         <p class="filename">${escapeText(item.kind === 'none' ? item.job : filename(item, 0))}</p>
-        ${item.date ? `<p class="facts">${showDay(item.date)}${item.kind === 'none' ? '' : ` · ${payText(item.pay)}`}</p>` : ''}
+        ${item.date ? `<p class="facts">${showDay(item.date)}${item.kind === 'none' ? '' : ` · ${payText(item.pay) || t('byVoice', { n: item.voice?.seconds ?? 0 })}`}</p>` : ''}
         ${(item.fixes || []).map(fix => `<p class="facts fixed">${escapeText([fixText(fix), fix.comment].filter(Boolean).join(' · '))}</p>`).join('')}
         ${leaving(item, now)}
         ${canFix(item) ? `<button data-act="wrong">${t('wrong')}</button>` : ''}
@@ -1399,6 +1446,163 @@ async function run(action) {
   }
 }
 
+// Our own camera. The phone's camera app asks "use this photo?" after every shot, and a page cannot switch that off.
+let stream, recording, mediaTurn = 0, asleep = false, misses = 0;
+const canLens = () => !!navigator.mediaDevices?.getUserMedia;
+const canVoice = () => agency?.program >= VOICE && canLens() && 'MediaRecorder' in window;
+const speaks = () => canVoice() && profile.voice === true;
+const end = media => media?.getTracks().forEach(track => track.stop());
+
+function dropRecording() {
+  if (!recording) return;
+  const { recorder, timer, context } = recording;
+  recording = null;
+  clearInterval(timer);
+  context?.close().catch(() => {});
+  if (recorder.state !== 'inactive') recorder.stop();
+}
+// Answers that arrive after this (a permission given late) are switched off again.
+function stopMedia() {
+  mediaTurn++;
+  dropRecording();
+  end(stream);
+  stream = null;
+}
+
+function takePhoto(retake = false) {
+  if (!canLens() || profile.lens === false) return choose('camera', retake);
+  replacing = retake;
+  lens();
+}
+
+function lens() {
+  stopMedia();
+  view('lens', `<video muted playsinline></video><p>${t('lensOpening')}</p>
+    <div class="shoot"><button class="square" data-act="lensClose" aria-label="${t('back')}">${icon('back')}</button>
+      <button class="shutter" data-act="shutter" aria-label="${t('shutter')}" disabled></button></div>`);
+  openLens(mediaTurn);
+}
+async function openLens(turn) {
+  try {
+    // With voice on, one question from the phone covers both the camera and the microphone.
+    const media = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } }, audio: speaks()
+    });
+    if (turn !== mediaTurn) return end(media);
+    stream = media;
+    const video = root.querySelector('video');
+    video.srcObject = new MediaStream(media.getVideoTracks());
+    await video.play();
+    if (turn !== mediaTurn) return;
+    root.querySelector('p').textContent = t('aim');
+    root.querySelector('.shutter').disabled = false;
+  } catch {
+    if (turn !== mediaTurn) return;
+    stopMedia();
+    view('lens off', `${header('camera', 'lensClose')}<p>${t('noLens')}</p>
+      <button class="primary" data-act="phoneCamera">${icon('camera')}${t('phoneCamera')}</button>`);
+  }
+}
+async function shutter() {
+  const video = root.querySelector('video');
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext('2d').drawImage(video, 0, 0);
+  const file = await new Promise(done => canvas.toBlob(done, 'image/jpeg', 0.95));
+  canvas.width = canvas.height = 0;
+  if (!file) return warn('decode');
+  await capture(file, false);
+}
+
+const afterPhoto = () => speaks() ? speak() : review();
+
+// The photo is already stored. The microphone opens by itself; one tap ends it.
+function speak(again = false) {
+  dropRecording();
+  stream?.getVideoTracks().forEach(track => { track.stop(); stream.removeTrack(track); });
+  view('voice', `<header>
+      <button data-act="retake">${icon('retake')}${t('retake')}</button>
+      <button data-act="more" ${current.count >= 20 ? 'disabled' : ''}>${icon('add')}${t('more')}</button>
+    </header>
+    <div class="crop"><img alt="${t('check')}"></div>
+    <h1 ${again ? 'class="again" role="alert"' : ''}>${t(again ? 'notHeard' : 'speak')}</h1>
+    ${agency.jobs.length ? `<p>${t('speakExample', { job: escapeText(profile.last || agency.jobs[0]) })}</p>` : ''}
+    <div class="meter" role="status"><i>${icon('mic')}</i><span>${t('micOpening')}</span></div>
+    <button class="primary" data-act="voiceDone" disabled>${icon('check')}${t('voiceDone')}</button>
+    <button class="undo" data-act="toJobs">${t('tapInstead')}</button>
+    <button class="link danger" data-act="discard">${icon('remove')}${t('remove')}</button>`);
+  preview(current.count - 1);
+  listen(mediaTurn);
+}
+async function listen(turn) {
+  try {
+    if (!stream?.getAudioTracks().some(track => track.readyState === 'live')) {
+      const media = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (turn !== mediaTurn) return end(media);
+      stream = media;
+    }
+    const mimeType = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(type => MediaRecorder.isTypeSupported(type));
+    const recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 48000 });
+    const mine = recording = { recorder, parts: [], began: Date.now(), peak: 0, measured: false };
+    recorder.ondataavailable = event => { if (event.data.size) mine.parts.push(event.data); };
+    recorder.start();
+    let analyser, samples;
+    try {
+      mine.context = new AudioContext();
+      analyser = mine.context.createAnalyser();
+      samples = new Float32Array(analyser.fftSize);
+      mine.context.createMediaStreamSource(stream).connect(analyser);
+      mine.context.resume().catch(() => {});
+    } catch { /* The level is only a help. The recording works without it. */ }
+    const meter = root.querySelector('.meter'), label = meter.querySelector('span');
+    meter.classList.add('on');
+    root.querySelector('[data-act=voiceDone]').disabled = false;
+    const tick = () => {
+      const seconds = Math.floor((Date.now() - mine.began) / 1000);
+      label.textContent = `${t('listening')} ${seconds}`;
+      if (analyser && mine.context.state === 'running') {
+        analyser.getFloatTimeDomainData(samples);
+        const level = samples.reduce((most, value) => Math.max(most, Math.abs(value)), 0);
+        mine.measured = true;
+        mine.peak = Math.max(mine.peak, level);
+        meter.style.setProperty('--level', Math.min(1, level * 4).toFixed(2));
+      }
+      if (seconds >= VOICE_SECONDS) run(voiceDone);
+    };
+    mine.timer = setInterval(tick, 100);
+    tick();
+  } catch {
+    if (turn !== mediaTurn) return;
+    review();
+    warn('noMic');
+  }
+}
+
+async function voiceDone() {
+  const mine = recording;
+  if (!mine) return;
+  const { recorder } = mine;
+  const length = Date.now() - mine.began;
+  if (recorder.state !== 'inactive') {
+    await new Promise(done => { recorder.onstop = done; recorder.stop(); });
+  }
+  const sound = new Blob(mine.parts, { type: (recorder.mimeType || 'audio/mp4').split(';')[0] });
+  // Silence is caught here, while the person is still looking, and also without a signal.
+  if (!sound.size || length < 700 || (mine.measured && mine.peak < 0.01)) {
+    if (++misses < 2) return speak(true);
+    review();
+    return warn('notHeardTap');
+  }
+  const fields = { job: '', pay: '', date: current.date || dayOf(current.time), voice: { seconds: Math.max(1, Math.round(length / 1000)) } };
+  const record = { ...current, ...fields, hold: true };
+  await transaction(['receipts', 'pages'], 'readwrite', (receipts, pages) => {
+    pages.put(sound, [record.id, VOICE_AT]);
+    receipts.put(record, record.id);
+  });
+  return complete(fields);
+}
+
 function choose(id, retake = false) {
   replacing = retake;
   const input = document.getElementById(id);
@@ -1442,7 +1646,8 @@ async function commitPage() {
   unwrittenPage = null;
   current = draft;
   photos[draft.count - 1] = blob;
-  review();
+  misses = 0;
+  afterPhoto();
 }
 
 async function finish(record) {
@@ -1459,10 +1664,11 @@ function named({ hold: _, ...record }) {
     const [year, month, day] = record.date.split('-').map(Number);
     time = new Date(time).setFullYear(year, month - 1, day);
   }
-  return { ...record, base: receiptName(agency || profile, record.job, time, records), next: 0 };
+  return { ...record, base: receiptName(agency || profile, record.job || '音声', time, records), next: 0 };
 }
 
 async function remember(job) {
+  if (!job) return;
   profile.last = job;
   profile.recent = [job, ...(profile.recent || []).filter(name => name !== job)].slice(0, 12);
   await JobSource.save(profile);
@@ -1524,8 +1730,24 @@ async function act(button) {
       await JobSource.save(profile);
       return home();
     case 'camera':
-    case 'more': return choose('camera');
-    case 'retake': return choose('camera', true);
+    case 'more': return takePhoto();
+    case 'retake': return takePhoto(true);
+    case 'shutter': return shutter();
+    case 'lensClose': return current ? afterPhoto() : home();
+    case 'phoneCamera':
+      choose('camera', replacing);
+      profile.lens = false;
+      // Not awaited: a photo that comes back while this runs must not be turned away.
+      JobSource.save(profile).catch(() => warn('storage'));
+      return;
+    case 'speak':
+      misses = 0;
+      return speak();
+    case 'voiceDone': return voiceDone();
+    case 'mode':
+      profile.voice = button.dataset.mode === 'voice';
+      await JobSource.save(profile);
+      return settings();
     case 'gallery': return choose('gallery');
     case 'commit': return commitPage();
     case 'dropPage':
@@ -1641,6 +1863,10 @@ root.addEventListener('change', event => {
     picked.delete(id);
     return updatePick();
   }
+  if (event.target.id === 'lens') {
+    profile.lens = event.target.checked;
+    return run(() => JobSource.save(profile));
+  }
   if (event.target.id !== 'files') return;
   run(async () => {
     const previous = agency.files;
@@ -1723,7 +1949,7 @@ async function resume() {
   current = records.find(item => item.status === 'draft') || records.find(item => item.resume);
   if (current) {
     photos = await loadPages(current);
-    if (current.status === 'draft') return current.hold && agency ? lastLook() : review();
+    if (current.status === 'draft') return current.hold && agency ? lastLook() : afterPhoto();
     return single();
   }
   if (!profile.helpSeen && (!agency || agency.files)) return help(true);
@@ -1746,7 +1972,15 @@ window.addEventListener('hashchange', () => {
 window.addEventListener('online', () => { updateDelivery(); reconnect(); });
 window.addEventListener('offline', updateDelivery);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') return;
+  if (document.visibilityState !== 'visible') {
+    // Put away: the camera and microphone go off. An unfinished recording is dropped, the photo stays.
+    asleep = !!stream;
+    if (asleep) stopMedia();
+    return;
+  }
+  if (asleep && !busy && root.classList.contains('lens')) lens();
+  if (asleep && !busy && root.classList.contains('voice')) speak();
+  asleep = false;
   // An installed app can stay open for days. Refresh the warning on return.
   // A finished receipt is over: coming back starts at the camera button.
   if (!busy && ['home', 'done'].some(name => root.classList.contains(name))) home();
