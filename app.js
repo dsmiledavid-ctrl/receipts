@@ -2,7 +2,7 @@
 
 const LONG_EDGE = 2000;
 const JPEG_QUALITY = 0.8;
-const BUILD = 7;
+const BUILD = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const KEEP_MS = 30 * DAY_MS;
 // Sent photos that were never saved to the phone get a warning before removal,
@@ -39,7 +39,7 @@ const copy = {
   revoked: ['連携が無効です。事務所に連絡してください', 'Pairing is invalid. Contact the agency.'],
   unpair: ['連携を解除', 'Unpair'],
   unpairConfirm: ['連携を解除しますか？ 未送信の写真は残ります。同じコードで再連携すると送信できます。', 'Unpair? Unsent photos stay here. Pair with the same code to resume sending.'],
-  replacePair: ['連携先を変更しますか？ これまでの未送信の写真は元の連携先にのみ送れます。', 'Change pairing? Earlier unsent photos can only go to the original pairing.'],
+  replacePair: ['連携先を変更しますか？ これまでの未送信の写真は、確認するまで新しい連携先には送られません。', 'Change pairing? Earlier unsent photos are not sent to the new pairing unless you confirm it.'],
   files: ['ファイルにも保存する', 'Also save to Files'],
   skipped: ['スマホに未保存', 'Not saved to phone'],
   keepOpen: ['送信が終わるまでアプリを開いたままにして、領収書は捨てないでください。', 'Keep the app open and keep the paper receipts until sending finishes.'],
@@ -65,6 +65,18 @@ const copy = {
   send: ['送信', 'Send'],
   sending: ['送信します', 'Sending'],
   reconnect: ['元のコードで再連携してください', 'Pair again with the original code.'],
+  // JA-DRAFT, all of the following
+  notYet: ['まだ送信できていません。このスマホに残っていて、アプリを開いている間に自動でもう一度送ります。領収書は捨てないでください。', 'Not sent yet. It is safe on this phone and the app tries again while it is open. Keep the paper receipt.'],
+  refused: ['事務所のシートが受け付けませんでした。事務所に連絡してください。領収書は捨てないでください。', 'The agency’s Sheet did not accept this. Contact the agency and keep the paper receipt.'],
+  unreadable: ['スマホに残っている写真を読み込めません。領収書をもう一度撮ってください。', 'The photo on this phone cannot be read. Please photograph the receipt again.'],
+  voiceWaits: ['録音は、事務所のシートが対応するまで送れません。「まちがいを知らせる」から仕事と支払いを選べます。', 'The recording waits until the agency’s Sheet can take it. You can choose job and payment under “Something’s wrong”.'],
+  otherPair: ['前の連携先の領収書です。今の連携先には送られません。', 'This belongs to an earlier pairing. It is not sent to the current one.'],
+  move: ['新しいコードで送る', 'Send with the new code'],
+  moveConfirm: ['前のコードで未送信の領収書{n}件を、新しいコードで「{name}」として送りますか？', 'Send {n} receipt(s) waiting under the earlier code with the new code, as “{name}”?'],
+  saveFirst: ['事務所に届いていない領収書です。先に「保存する」で写真を保存してください。', 'The agency may not have this receipt. Save the photo first, then delete.'],
+  confirmUnsent: ['この領収書は事務所に届いていない可能性があります。アプリから完全に削除しますか？ 元に戻せません。', 'The agency may NOT have received this receipt. Delete it from the app for good? This cannot be undone.'],
+  revokedWaits: ['連携が無効なため、まだ送れていません。このスマホに残っています。事務所に連絡してください。領収書は捨てないでください。', 'Not sent, because the pairing is invalid. It is still on this phone. Contact the agency and keep the paper receipt.'],
+  damagedDraft: ['途中の領収書の写真が読み込めません。この領収書は送信されていません。アプリから削除しますか？ まだ撮り直していなければ、紙の領収書をもう一度撮ってください。', 'The photo of an unfinished receipt cannot be read. It was never sent. Delete it from the app? If you have not photographed that paper again yet, please do.'],
   noJobs: ['仕事名がありません。事務所に連絡してください。', 'No jobs available. Contact the agency.'],
   limit: ['1件につき20枚までです', 'Up to 20 pages per receipt'],
   keep: ['未送信の写真は自動で消えません。送信した写真は約30日間アプリに残ります。スマホに保存していない写真は、消える前にお知らせします。', 'Unsent photos are never removed automatically. Sent photos stay in the app for about 30 days, with a warning before unsaved ones go.'],
@@ -235,6 +247,20 @@ function takeLink() {
 let incoming = takeLink();
 let agency;
 let jobsRequest;
+// For every pairing this phone has had: a one-way mark of the Sheet's address and the performer's name. No codes.
+let pairings = {};
+const sha = async text => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))),
+  byte => byte.toString(16).padStart(2, '0')).join('');
+async function rememberPairing(pair) {
+  const label = { office: await sha(pair.url), name: pair.performer || pair.name };
+  await transaction(['settings'], 'readwrite', store => {
+    const saved = store.get('pairings');
+    saved.onsuccess = () => {
+      pairings = { ...saved.result, [pair.owner]: label };
+      store.put(pairings, 'pairings');
+    };
+  });
+}
 
 function decodePair(input) {
   try {
@@ -297,6 +323,7 @@ async function invalidate(pair) {
   if (pair !== agency || pair.invalid) return;
   pair.invalid = true;
   updateWarning();
+  updateDelivery();
   await patchAgency(pair, { invalid: true });
 }
 
@@ -306,7 +333,8 @@ const JobSource = {
     if (result?.error === 'bad_token') return 'revoked';
     if (result?.ok !== true || result.v !== 1 || !Array.isArray(result.jobs) ||
         !result.jobs.every(job => typeof job === 'string' && job.trim())) return null;
-    return { jobs: result.jobs, program: Number(result.program) || 0 };
+    return { jobs: result.jobs, program: Number(result.program) || 0,
+      performer: typeof result.performer === 'string' ? result.performer.trim() : '' };
   },
 
   async refresh() {
@@ -317,14 +345,22 @@ const JobSource = {
       const answer = await this.fetch(pair);
       if (pair !== agency || !answer) return;
       if (answer === 'revoked') return await invalidate(pair);
-      const { jobs, program } = answer;
+      const { jobs, program, performer } = answer;
+      if (performer && performer !== pair.performer) {
+        pair.performer = performer;
+        await patchAgency(pair, { performer });
+        await rememberPairing(pair);
+      }
       const changed = JSON.stringify(pair.jobs) !== JSON.stringify(jobs);
       const upgraded = (pair.program || 0) !== program;
       if (!changed && !upgraded && !pair.invalid) return;
       pair.jobs = jobs;
       pair.program = program;
       pair.invalid = false;
+      // A changed Sheet program may take now what it refused before.
+      if (upgraded) for (const page of deliveries.values()) if (!page.sentAt) delete page.retryAt;
       updateWarning();
+      updateDelivery();
       // Never move the buttons under a finger: only the plain job list is redrawn.
       if (changed && root.classList.contains('review')) showJobs();
       if (upgraded && !busy && root.classList.contains('home')) home();
@@ -393,8 +429,8 @@ function waiting(record) {
   return uploadState(record) === 'unsent' || corrections(record).some(entry => !entry.sentAt);
 }
 
-async function clearPages(record, removeRecord) {
-  if (uploadState(record) === 'unsent' || (removeRecord && waiting(record))) return;
+async function clearPages(record, removeRecord, force = false) {
+  if (!force && (uploadState(record) === 'unsent' || (removeRecord && waiting(record)))) return;
   const notes = corrections(record);
   const range = IDBKeyRange.bound([record.id, 0], [record.id, record.count - 1]);
   await transaction(['receipts', 'pages', 'outbox'], 'readwrite', (receipts, pages, outbox) => {
@@ -595,21 +631,101 @@ async function message(page, receipt) {
   };
 }
 
+// Answers that mean "this exact message is not accepted". Trying again every few minutes would not help.
+const REFUSED = ['bad_json', 'bad_fields', 'bad_image', 'bad_sound', 'unknown_action'];
+const REFUSED_WAIT = 60 * 60 * 1000;
+const MANY_TRIES = 8; // about nine minutes of waiting
+// A recording needs Sheet program 5. If the office went back to 4, it waits here and nothing is thrown away.
+const heldBack = page => !!page.voice && !(agency?.program >= VOICE);
+// Why something is still on the phone, or '' while it is simply on its way.
+function problem(page) {
+  if (page.sentAt) return '';
+  if (page.owner !== agency?.owner) return 'otherPair';
+  // "Photograph it again" would be wrong for a recording: its photo has already arrived.
+  if (page.error === 'unreadable' && !page.voice) return 'unreadable';
+  // The office switched the code off: nothing goes out. (A stale window is not that.)
+  if (agency.invalid && !agency.stale) return 'revokedWaits';
+  if (page.error === 'unreadable') return 'notYet';
+  if (heldBack(page)) return 'voiceWaits';
+  if (REFUSED.includes(page.error)) return 'refused';
+  return page.failures >= 2 ? 'notYet' : '';
+}
+const PROBLEMS = ['revokedWaits', 'refused', 'unreadable', 'voiceWaits', 'notYet', 'otherPair'];
+function trouble(pages) {
+  const found = pages.map(problem);
+  return PROBLEMS.find(name => found.includes(name)) || '';
+}
+const partsOf = record => [...deliveries.values()].filter(page => page.id === record.id);
+// Something that cannot be sent may be deleted by hand, but only after its photo was saved outside the app.
+const removable = record => partsOf(record).some(page => !page.sentAt &&
+  (['revokedWaits', 'refused', 'voiceWaits', 'otherPair'].includes(problem(page)) || page.failures >= MANY_TRIES));
+// (An expired receipt has no photo left here, and only leaves the app after every photo arrived.)
+const kept = record => record.kind === 'none' || record.status === 'shared' || record.expired ||
+  partsOf(record).some(page => !page.voice && page.error === 'unreadable' && page.failures >= MANY_TRIES);
+
+// Same Sheet and same performer under a new code. Anything else never changes hands.
+const sameName = (a, b) => a.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase() === b.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+function movable(page) {
+  if (page.sentAt || !agency || agency.invalid || page.owner === agency.owner) return false;
+  const from = pairings[page.owner], to = pairings[agency.owner];
+  return !!from && !!to && from.office === to.office && sameName(from.name, to.name);
+}
+async function moveQueue() {
+  const pages = [...deliveries.values()].filter(movable);
+  if (!pages.length || !confirm(t('moveConfirm', { n: new Set(pages.map(page => page.id)).size, name: pairings[agency.owner].name }))) return;
+  const owners = new Set(pages.map(page => page.owner)), target = agency.owner;
+  await transaction(['outbox', 'settings'], 'readwrite', (outbox, store) => {
+    const active = store.get('agency');
+    active.onsuccess = () => {
+      if (active.result?.owner !== target) return; // another window changed the pairing
+      const all = outbox.getAll();
+      // Sent ones too: a correction follows the owner of its receipt.
+      all.onsuccess = () => {
+        for (const page of all.result) if (owners.has(page.owner)) {
+          const { retryAt: _, failures: __, error: ___, ...rest } = page;
+          outbox.put({ ...rest, owner: target }, [page.id, page.index]);
+        }
+      };
+    };
+  });
+  for (const page of await read('outbox')) deliveries.set(keyOf(page), page);
+  updateDelivery();
+  sendQueued(true);
+}
+
+// Another window may have confirmed, moved or removed this page meanwhile: only add what this try found out.
+async function settle(page, error) {
+  const key = [page.id, page.index], failures = (page.failures || 0) + 1;
+  const news = error === null ? { sentAt: Date.now(), error: '' } : { failures, error,
+    retryAt: Date.now() + (REFUSED.includes(error) ? REFUSED_WAIT : Math.min(300000, 2000 * 2 ** (failures - 1))) };
+  await transaction(['outbox'], 'readwrite', store => {
+    const check = store.get(key);
+    check.onsuccess = () => {
+      if (check.result && !check.result.sentAt) store.put({ ...check.result, ...news }, key);
+    };
+  });
+  const persisted = await read('outbox', key);
+  if (persisted) deliveries.set(keyOf(page), persisted);
+  else deliveries.delete(keyOf(page));
+  updateDelivery();
+}
+
 async function upload(page, pair) {
-  const key = [page.id, page.index];
   const receipt = await read('receipts', page.id);
   if (!receipt) {
     deliveries.delete(keyOf(page));
     updateDelivery();
     return;
   }
-  const content = await message(page, receipt);
+  let content;
+  // One photo the phone cannot read must not hold up the ones behind it.
+  try { content = await message(page, receipt); } catch { return settle(page, 'unreadable'); }
   if (pair !== agency || pair.invalid) return;
   const active = await read('settings', 'agency');
   if (pair !== agency || pair.invalid) return;
   if (active?.owner !== pair.owner) {
     // Another window changed the pairing. Do not send with stale credentials.
-    pair.invalid = true;
+    pair.invalid = pair.stale = true;
     updateWarning();
     updateDelivery();
     return;
@@ -620,24 +736,7 @@ async function upload(page, pair) {
     body: JSON.stringify({ v: 1, token: pair.token, receiptId: page.id, ...content })
   });
   if (response?.error === 'bad_token') return invalidate(pair);
-  const update = { ...page };
-  if (response?.ok === true) {
-    update.sentAt = Date.now();
-  } else {
-    update.failures = (page.failures || 0) + 1;
-    update.retryAt = Date.now() + Math.min(300000, 2000 * 2 ** (update.failures - 1));
-  }
-  // Another tab may already have confirmed or removed this page.
-  await transaction(['outbox'], 'readwrite', store => {
-    const check = store.get(key);
-    check.onsuccess = () => {
-      if (check.result && !check.result.sentAt) store.put(update, key);
-    };
-  });
-  const persisted = await read('outbox', key);
-  if (persisted) deliveries.set(keyOf(page), persisted);
-  else deliveries.delete(keyOf(page));
-  updateDelivery();
+  await settle(page, response?.ok === true ? null : typeof response?.error === 'string' ? response.error.slice(0, 40) : '');
 }
 
 let sending = false, retryTimer;
@@ -660,7 +759,7 @@ async function drain(manual) {
   // later pages. The deadlines survive a restart and manual Send can retry now.
   const forced = new Set(manual ? deliveries.keys() : []);
   while (agency && !agency.invalid && navigator.onLine) {
-    const unsent = [...deliveries.values()].filter(p => !p.sentAt && p.owner === agency.owner);
+    const unsent = [...deliveries.values()].filter(p => !p.sentAt && p.owner === agency.owner && !heldBack(p));
     // A correction or recording goes only after its receipt, or the Sheet has no row to put it on.
     const extra = p => p.fix || p.voice;
     const waiting = unsent.filter(p => !extra(p) || !unsent.some(q => q.id === p.id && !extra(q)));
@@ -898,9 +997,8 @@ async function pairDevice() {
   if (!answer || answer === 'revoked') return warn(answer || 'pairError');
 
   // Outbox records carry a one-way pairing identity, never credentials.
-  const key = new TextEncoder().encode(JSON.stringify([pair.url, pair.token]));
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', key));
-  pair.owner = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
+  pair.owner = await sha(JSON.stringify([pair.url, pair.token]));
+  pair.performer = answer.performer;
   pair.jobs = answer.jobs;
   pair.program = answer.program;
   pair.files = agency?.owner === pair.owner ? agency.files : false;
@@ -910,6 +1008,7 @@ async function pairDevice() {
     await JobSource.save(profile);
   }
   await changeAgency(pair);
+  await rememberPairing(pair).catch(() => {});
   incoming = null;
   await resume();
   sendQueued();
@@ -987,25 +1086,35 @@ function updateDelivery() {
     panel.hidden = !waiting.length;
     panel.querySelector('strong').textContent = t('unsentCount', { n: waiting.length });
     const mine = waiting.some(page => page.owner === agency?.owner);
-    panel.querySelector('button').hidden = !mine;
-    panel.querySelector('p').textContent = t(navigator.onLine ? 'keepOpen' : 'noSignal');
+    panel.querySelector('[data-act=send]').hidden = !mine;
+    const own = trouble(waiting.filter(page => page.owner === agency?.owner));
+    panel.querySelector('p').textContent = t(!navigator.onLine ? 'noSignal' : own || 'keepOpen');
     panel.querySelector('p').hidden = !mine;
-    panel.querySelector('small').hidden = !waiting.some(page => page.owner !== agency?.owner);
+    const moves = waiting.some(movable);
+    panel.querySelector('[data-act=move]').hidden = !moves;
+    panel.querySelector('small').hidden = moves || !waiting.some(page => page.owner !== agency?.owner);
   }
   const state = root.querySelector('.state');
   if (state) {
-    const open = waiting(records.find(record => record.id === finished));
+    const item = records.find(record => record.id === finished);
+    const open = waiting(item), why = trouble(partsOf(item));
     state.classList.toggle('sent', !open);
-    state.innerHTML = `${open ? '' : icon('check')}<span>${t(!open ? 'mayClose' : navigator.onLine ? 'sendingNow' : 'noSignal')}</span>`;
+    state.innerHTML = `${open ? '' : icon('check')}<span>${!open ? t('mayClose') : !navigator.onLine ? t('noSignal') : why ? t(why) : t('sendingNow') + ' ' + t('keepOpen')}</span>`;
   }
   for (const row of root.querySelectorAll('article[data-id]')) {
     const status = row.querySelector('.delivery-state');
     if (!status) continue;
-    const pending = waiting(records.find(record => record.id === row.dataset.id));
+    const item = records.find(record => record.id === row.dataset.id);
+    const pending = waiting(item), why = trouble(partsOf(item));
+    const reason = row.querySelector('.why');
+    if (reason) {
+      reason.textContent = why ? t(why) : '';
+      reason.hidden = !why;
+    }
     status.textContent = t(pending ? 'unsent' : 'sent');
     status.classList.toggle('danger', pending);
     const remove = row.querySelector('[data-act=remove]');
-    if (remove) remove.disabled = pending;
+    if (remove) remove.disabled = pending && !removable(item);
   }
 }
 
@@ -1020,7 +1129,7 @@ function home() {
   view('home', `<header>${logo}<h1>${t('title')}</h1>
     <button class="square" data-act="settings" aria-label="${t('settings')}">${icon('settings')}</button></header>
     <section id="delivery" aria-live="polite" hidden>
-      <strong></strong><button data-act="send">${t('send')}</button><p></p><small>${t('reconnect')}</small>
+      <strong></strong><button data-act="send">${t('send')}</button><p></p><button data-act="move" hidden>${t('move')}</button><small>${t('reconnect')}</small>
     </section>
     ${soon.length ? `<section id="expiring">
       <strong>${t('soon', { n: soon.length, d: Math.min(...soon.map(item => daysLeft(item, now))) })}</strong>
@@ -1085,7 +1194,7 @@ function tint(job) {
   }
   return tints[job];
 }
-const chip = job => `<i class="chip tint${tint(job)}" aria-hidden="true">${escapeText([...job][0].toUpperCase())}</i>`;
+const chip = job => `<i class="chip tint${tint(job)}" aria-hidden="true">${escapeText(([...job][0] || '?').toUpperCase())}</i>`;
 const jobButton = (job, last) => `<button data-act="job" data-job="${escapeText(job)}" class="${last ? 'last' : ''}">${modern() ? `${chip(job)}<span>${escapeText(job)}</span>` : escapeText(job)}${icon('right')}</button>`;
 
 // Two columns and the last used jobs on top, so ten jobs need no scrolling.
@@ -1197,6 +1306,15 @@ async function hold(fields) {
   lastLook();
 }
 
+// The recording and what was said with it go. The photo and its day stay.
+async function dropVoice({ voice: _, job: __, pay: ___, ...record }) {
+  await transaction(['receipts', 'pages'], 'readwrite', (receipts, pages) => {
+    receipts.put(record, record.id);
+    pages.delete([record.id, VOICE_AT]);
+  });
+  return record;
+}
+
 async function unhold() {
   const { hold: _, ...record } = current;
   if (record.kind === 'none') {
@@ -1204,6 +1322,12 @@ async function unhold() {
     await transaction(['receipts'], 'readwrite', receipts => { receipts.delete(record.id); });
     current = record;
     return noReceipt();
+  }
+  if (record.voice) {
+    // Spoken, so there is no tapped choice to go back to.
+    current = await dropVoice(record);
+    misses = 0;
+    return afterPhoto();
   }
   await writeReceipt(record);
   current = record;
@@ -1295,6 +1419,7 @@ function historyList() {
         <p class="filename">${escapeText(item.kind === 'none' ? item.job : filename(item, 0))}</p>
         ${item.date ? `<p class="facts">${showDay(item.date)}${item.kind === 'none' ? '' : ` · ${payText(item.pay) || t('byVoice', { n: item.voice?.seconds ?? 0 })}`}</p>` : ''}
         ${(item.fixes || []).map(fix => `<p class="facts fixed">${escapeText([fixText(fix), fix.comment].filter(Boolean).join(' · '))}</p>`).join('')}
+        ${item.paired ? '<p class="facts why"></p>' : ''}
         ${leaving(item, now)}
         ${canFix(item) ? `<button data-act="wrong">${t('wrong')}</button>` : ''}
         ${item.expired ? '' : `<button disabled data-act="retry">${t(item.status === 'shared' ? 'again' : 'save')}</button>`}
@@ -1808,6 +1933,7 @@ async function act(button) {
       if (agency?.invalid) reconnect();
       else sendQueued(true);
       break;
+    case 'move': return moveQueue();
     case 'history': return historyList();
     case 'select': return pickList();
     case 'soonSave': return pickList(expiringSoon(Date.now()).map(item => item.id));
@@ -1843,8 +1969,10 @@ async function act(button) {
       return finish(pending);
     }
     case 'remove':
-      if (uploadState(item) !== 'unsent' && confirm(t('confirm'))) {
-        await clearPages(item, true);
+      if (waiting(item) && !removable(item)) break;
+      if (waiting(item) && !kept(item)) return warn('saveFirst');
+      if (confirm(t(waiting(item) ? 'confirmUnsent' : 'confirm'))) {
+        await clearPages(item, true, true);
         records = records.filter(r => r.id !== item.id);
         historyList();
       }
@@ -1930,6 +2058,8 @@ async function start() {
     agency.filesOptIn = true;
   }
   setLanguage(profile?.language ?? 'ja');
+  pairings = await read('settings', 'pairings') ?? {};
+  if (agency && !pairings[agency.owner]) await rememberPairing(agency).catch(() => {});
   for (const page of await read('outbox')) deliveries.set(keyOf(page), page);
   await expireShared();
   records = await read('receipts');
@@ -1946,14 +2076,39 @@ async function resume() {
     if (isIOS && !standalone) return install();
     return welcome();
   }
-  current = records.find(item => item.status === 'draft') || records.find(item => item.resume);
-  if (current) {
-    photos = await loadPages(current);
-    if (current.status === 'draft') return current.hold && agency ? lastLook() : afterPhoto();
-    return single();
+  let damaged = false;
+  const broken = [];
+  current = null;
+  for (const item of [...records.filter(item => item.status === 'draft'), ...records.filter(item => item.status !== 'draft' && item.resume)]) {
+    // A receipt whose photo cannot be read is set aside, so the rest of the app still opens.
+    try { photos = await loadPages(item); } catch {
+      if (item.status === 'draft') broken.push(item);
+      else {
+        // It is in History. Say it once, and only if it may not have arrived.
+        if (typeof uploadState(item) !== 'number') damaged = true;
+        await updateReceipts([item], { resume: false }).catch(() => {});
+      }
+      continue;
+    }
+    current = item;
+    break;
   }
-  if (!profile.helpSeen && (!agency || agency.files)) return help(true);
-  home();
+  if (current) {
+    if (current.status !== 'draft') return single();
+    // A draft that has a recording but was never on its way is what version 7 left when Back crashed.
+    if (current.voice && !current.hold) current = await dropVoice(current).catch(() => current);
+    return current.hold && agency ? lastLook() : afterPhoto();
+  }
+  if (!profile.helpSeen && (!agency || agency.files)) help(true);
+  else home();
+  if (damaged) warn('unreadable');
+  // A draft was never on its way, so it may go. Asked once: repeating it would get the same paper sent twice.
+  for (const item of broken.filter(item => !item.damagedKept)) {
+    const answered = confirm(t('damagedDraft'))
+      ? clearPages(item, true, true).then(() => { records = records.filter(r => r.id !== item.id); })
+      : updateReceipts([item], { damagedKept: true });
+    await answered.catch(() => warn('storage'));
+  }
 }
 
 function openPairLink(link) {
